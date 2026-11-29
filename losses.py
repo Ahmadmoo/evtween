@@ -45,9 +45,9 @@ def path_grid(model, s, steps=128):
 
 
 def residual_grid(model, s, Lr, dt):
-    # residual events (ON, OFF) the model expects on each grid step, (B, 2, steps, H*W), from the raw path
+    # events besides the crossings (ON, OFF) the model expects on each grid step, (B, 2, steps, H*W): v8.4 the background
     steps = Lr.shape[1] - 1
-    return model.residual_rate(s, (Lr[:, 1:] - Lr[:, :-1]) * steps, dt) / steps
+    return (model.background_rate(s, dt, steps) / steps).contiguous()
 
 
 def _blur(v, ax, sig):
@@ -65,8 +65,8 @@ def _blur(v, ax, sig):
 
 
 def counts(model, s, ev, Lg, Rg):
-    # the ON / OFF events the model expects (crossings of the taut path: rise / C_on, fall / C_off; slope and background
-    # events Rg) and the real ones, per x-t bin and pixel: (B, 2, T, H, W) each
+    # the ON / OFF events the model expects (crossings of the taut path: rise / C_on, fall / C_off; background events Rg)
+    # and the real ones, per x-t bin and pixel: (B, 2, T, H, W) each
     b, pix, tau, pol = ev
     B, _, H, W = s["y0"].shape
     steps = Lg.shape[1] - 1
@@ -113,23 +113,37 @@ def _w1(m, g, ax):
 
 
 def emd_loss(model, s, ev, dt, Lg, Rg):
-    # earth mover's distance between the events the model expects and the real ones, per polarity, along t (per pixel, in
-    # ms), x (per row and x-t bin, in px) and y (per column and bin, in px); per real event. Where, not how many: both are
-    # scaled to mass 1 (the counts are the likelihood's and the x-t loss's job), weighted by the real events. The
-    # likelihood pays to cover every place an event might be (a cloud); this pays for how far the events are off, so when
-    # unsure, one sharp line in the middle costs less than a cloud
+    # earth mover's distance between the events the model expects and the real ones, per polarity and real event. Where,
+    # not how many: both are scaled to mass 1 (the counts are the likelihood's and the x-t loss's job), weighted by the
+    # real events. The likelihood pays to cover every place an event might be (a cloud); this pays for how far the events
+    # are off, so when unsure, one sharp line in the middle costs less than a cloud. v8.4: time and space apart, so no error
+    # is paid in the other's unit: time = along t per pixel (ms); space = along x (per row) and y (per column) of the
+    # whole gap's counts (px), which a timing error doesn't change. Returns (time, space)
     def run(Lg, Rg):
         m, g = counts(model, s, ev, Lg, Rg)
         ms = (dt * 1e3 / m.shape[2]).view(-1, 1, 1, 1, 1)  # ms per x-t bin
-        return ((_w1(m, g, 2) * ms).sum() + _w1(m, g, 3).sum() + _w1(m, g, 4).sum()) / g.sum().clamp(min=1)
+        M, G, n = m.sum(2, keepdim=True), g.sum(2, keepdim=True), g.sum().clamp(min=1)
+        return torch.stack([(_w1(m, g, 2) * ms).sum() / n, (_w1(M, G, 3).sum() + _w1(M, G, 4).sum()) / n])
 
-    return checkpoint(run, Lg, Rg, use_reentrant=False) if torch.is_grad_enabled() else run(Lg, Rg)
+    return tuple(checkpoint(run, Lg, Rg, use_reentrant=False) if torch.is_grad_enabled() else run(Lg, Rg))
+
+
+def event_terms(model, s, ev, dt, Lg, Rg, w):
+    # the event losses besides the likelihood, each where its weight is set
+    out = {}
+    if w.get("xt", 0) > 0:
+        out["xt"] = xt_loss(model, s, ev, dt, Lg, Rg, w.get("xt_blur", (2.0, 2.0)))
+    if w.get("emd_time", 0) > 0 or w.get("emd_space", 0) > 0:
+        out["emd_time"], out["emd_space"] = emd_loss(model, s, ev, dt, Lg, Rg)
+    if w.get("pmse", 0) > 0:
+        out["pmse"] = pmse_loss(model, s, ev, dt, Lg, Rg)
+    return out
 
 
 def pmse_loss(model, s, ev, dt, Lg, Rg):
     # PMSE of a sampled event stream, as its expected value E[(N - G)^2] = (E[N] - G)^2 + Var[N], N and G the mean counts
-    # of the 2 x 2 x 2 and 4 x 4 x 4 blocks (time slices x px) of each polarity. Crossings and slope events fire on
-    # schedule (a count off by one at most: variance ~0); background events are Poisson (variance = mean count), so random
+    # of the 2 x 2 x 2 and 4 x 4 x 4 blocks (time slices x px) of each polarity. Crossings fire on schedule (a count off
+    # by one at most: variance ~0); background events are Poisson (variance = mean count), so random
     # events cost more than scheduled ones. Relative to the mean square of the real blocks, mean of the two block sizes
     def run(Lg, Rg):
         m, g = counts(model, s, ev, Lg, Rg)
@@ -167,10 +181,10 @@ def event_nll(model, s, ev, dt, steps=128, mix=MIX, grids=None):
     # Crossings of the taut path in the frame-noise tube (model.paths): after every crossing the pixel draws thresholds
     # X_on*C_on, X_off*C_off with X ~ IG(1, k) and takes a reference ref = L; ON fires when the running max of (L - ref)/C_on
     # reaches X_on (OFF: running max of (ref - L)/C_off); the first wait of each pixel starts from the stationary state.
-    # Residual events (model.residual_rate: kappa x the raw path's slope, plus the background nu) come on top at their own
-    # rate and leave the pixel's state alone. Which events were crossings is unknown: a forward pass over each pixel's
+    # Background events (model.background_rate, v8.4: the only others) come on top at their own rate and leave the
+    # pixel's state alone. Which events were crossings is unknown: a forward pass over each pixel's
     # events sums over it (the last crossing is among the `mix` events before, or there was none since the gap started).
-    # Every pixel pays for the residual events it expects.
+    # Every pixel pays for the background events it expects.
     # grids: (Lr, Lg, Rg) from path_grid and residual_grid (computed here if not given)
     b, pix, tau, pol = ev
     B, _, H, W = s["y0"].shape
@@ -322,29 +336,26 @@ def compute(model, batch, w, stage):
         Lr, Lg = path_grid(model, s, w["grid"])
         Rg = residual_grid(model, s, Lr, batch["dt"])
         terms["nll"] = event_nll(model, s, ev, batch["dt"], w["grid"], w.get("mix", MIX), (Lr, Lg, Rg))
-        if stage == "interp":  # teacher only, decoder frozen: the path also matches the hidden real frames
+        if w.get("photo", 0) > 0:  # the path also matches the hidden real frames (v8.4: every stage, not only interp)
             terms["photo"] = photo_loss(model, s, batch["mid"], batch["mid_tau"])
-        else:
+        if stage != "interp":  # interp: teacher only, decoder frozen: nll + photo
             terms["sigreg"] = sigreg_loss(z)
-            if w.get("xt", 0) > 0:
-                terms["xt"] = xt_loss(model, s, ev, batch["dt"], Lg, Rg, w.get("xt_blur", (2.0, 2.0)))
-            for k, f in (("emd", emd_loss), ("pmse", pmse_loss)):
-                if w.get(k, 0) > 0:
-                    terms[k] = f(model, s, ev, batch["dt"], Lg, Rg)
+            terms.update(event_terms(model, s, ev, batch["dt"], Lg, Rg, w))
             if w.get("mask", 0) > 0:
                 terms["mask"] = mask_loss(model, p, batch["voxel"], ev, batch["dt"], w)
-    if stage in ("student", "joint"):
+    if stage in ("student", "joint"):  # v8.4: through the student's own decoder, with the teacher's losses
         zt = model.encode(p, batch["voxel"]).detach() if stage == "student" else z
         zh = model.predict(batch["ctx"], batch["ctx_tau"], batch["dt"])
-        sh = model.decode(p, zh)
+        sh = model.decode_student(p, zh)
         Lr, Lg = path_grid(model, sh, w["grid"])
         Rg = residual_grid(model, sh, Lr, batch["dt"])
         terms.update(jepa=F.mse_loss(zh, zt),
                      nll_student=event_nll(model, sh, ev, batch["dt"], w["grid"], w.get("mix", MIX), (Lr, Lg, Rg)))
-        for k, f in (("emd", emd_loss), ("pmse", pmse_loss)):
-            if w.get(k, 0) > 0:
-                terms[k + "_student"] = f(model, sh, ev, batch["dt"], Lg, Rg)
-    weight = dict(w, nll_student=w["nll"], emd_student=w.get("emd", 0), pmse_student=w.get("pmse", 0))
+        if w.get("photo", 0) > 0:
+            terms["photo_student"] = photo_loss(model, sh, batch["mid"], batch["mid_tau"])
+        terms.update({k + "_student": v for k, v in event_terms(model, sh, ev, batch["dt"], Lg, Rg, w).items()})
+    weight = {**dict(emd_time=0, emd_space=0), **w}
+    weight.update({k + "_student": weight.get(k, 0) for k in ("nll", "photo", "xt", "emd_time", "emd_space", "pmse")})
     return sum(weight[k] * v for k, v in terms.items()), terms
 
 
@@ -359,27 +370,24 @@ def diagnostics(model, batch, w, student=True):
     s = model.decode(p, z)
     Lr, Lg = path_grid(model, s, w["grid"])
     Rg = residual_grid(model, s, Lr, batch["dt"])
-    if w.get("xt", 0) > 0:
-        out["xt"] = xt_loss(model, s, ev, batch["dt"], Lg, Rg, w.get("xt_blur", (2.0, 2.0))).item()
     dL, C = Lg[:, 1:] - Lg[:, :-1], model.sensor(s["ds"])[0]
     cross = (F.relu(dL).sum((1, 2)) / C[:, 0] + F.relu(-dL).sum((1, 2)) / C[:, 1]).sum()
-    out["res_share"] = (Rg.sum() / (cross + Rg.sum())).item()  # share of the expected events that are slope or background
-    for k, f in (("emd", emd_loss), ("pmse", pmse_loss)):
-        if w.get(k, 0) > 0:
-            out[k] = f(model, s, ev, batch["dt"], Lg, Rg).item()
+    out["bg_share"] = (Rg.sum() / (cross + Rg.sum())).item()  # share of the expected events that are background
+    out["flow_px"] = s["a"].sum(1).norm(dim=1).flatten().quantile(0.95).item()  # how far the path moves (95th pct, px)
+    out.update({k: v.item() for k, v in event_terms(model, s, ev, batch["dt"], Lg, Rg, w).items()})
     if batch["mid"].shape[1]:
         out["photo"] = photo_loss(model, s, batch["mid"], batch["mid_tau"]).item()
     if w.get("mask", 0) > 0:  # masked-slice guess on every sample, the same hidden slices at every validation
         gen = torch.Generator(batch["dt"].device).manual_seed(0)
         out["mask"] = mask_loss(model, p, batch["voxel"], ev, batch["dt"], w, 1.0, gen).item()
-    if student:
+    if student:  # through the student's own decoder
         zh = model.predict(batch["ctx"], batch["ctx_tau"], batch["dt"])
-        out["nll_student"] = nll(zh)
-        out["gap"] = out["nll_student"] - out["nll"]
-        sh = model.decode(p, zh)
+        sh = model.decode_student(p, zh)
         Lr, Lg = path_grid(model, sh, w["grid"])
         Rg = residual_grid(model, sh, Lr, batch["dt"])
-        for k, f in (("emd", emd_loss), ("pmse", pmse_loss)):
-            if w.get(k, 0) > 0:
-                out[k + "_student"] = f(model, sh, ev, batch["dt"], Lg, Rg).item()
+        out["nll_student"] = event_nll(model, sh, ev, batch["dt"], w["grid"], w.get("mix", MIX), (Lr, Lg, Rg)).item()
+        out["gap"] = out["nll_student"] - out["nll"]
+        out.update({k + "_student": v.item() for k, v in event_terms(model, sh, ev, batch["dt"], Lg, Rg, w).items()})
+        if batch["mid"].shape[1]:
+            out["photo_student"] = photo_loss(model, sh, batch["mid"], batch["mid_tau"]).item()
     return out

@@ -8,7 +8,6 @@ VJEPA21_URL = "https://dl.fbaipublicfiles.com/vjepa2/vjepa2_1_vitl_dist_vitG_384
 LEVJEPA_ID = "galilai-group/LeVJEPA-VideoMix-Large"
 NOISE_BINS = 16  # brightness bins of the measured frame noise (tube width)
 C_RANGE = (0.5, 2.0)  # |L1 - L0| of the pixels that measure the thresholds: above the frame noise, below the sensor's speed limit
-KAPPA0 = 0.01  # residual events per threshold of raw path change at z = 0
 VIS = 3  # visibility V(tau) = sigmoid(cubic in tau)
 
 
@@ -218,8 +217,10 @@ class Backbone(nn.Module):
 
 class Student(nn.Module):
     # frozen video backbone (or LoRA-tuned) on the context frames + conv head: the time slots stacked on channels, ConvNeXt
-    # blocks on the token grid, then 16 / patch cells per token side. No position code and no attention: any image size
-    def __init__(self, backbone, dim, depth, patch=16, lora_rank=0, lora_blocks=8, context=4):
+    # blocks on the token grid, then 16 / patch cells per token side. No position code and no attention: any image size.
+    # v8.4: I0, I1 at full resolution through a conv encoder (the teacher's, frames only) join on the code grid, then 2 more
+    # blocks there: the pixel detail the 16 px tokens lack. Its last layer starts at 0 (the branch starts as no change)
+    def __init__(self, backbone, dim, depth, patch=16, lora_rank=0, lora_blocks=8, context=4, width=64):
         super().__init__()
         self.up = 16 // patch  # path-code cells per backbone token side (patch 8: 2 x 2 per 16 x 16 token)
         self.backbone = Backbone(backbone, dim, lora_rank, lora_blocks)
@@ -228,6 +229,10 @@ class Student(nn.Module):
         self.time = nn.Linear(16 * (slots + 1), dim)  # slot times and gap length, one vector per sample
         self.blocks = nn.Sequential(*[Block(dim) for _ in range(depth)])
         self.out = nn.Sequential(LayerNorm2d(dim), nn.Conv2d(dim, dim * self.up ** 2, 1), nn.PixelShuffle(self.up))
+        self.pix = EventEncoder(6, dim, width, int(math.log2(patch)), 1)
+        nn.init.zeros_(self.pix.net[-1].weight)
+        nn.init.zeros_(self.pix.net[-1].bias)
+        self.fine = nn.Sequential(Block(dim), Block(dim))
 
     def forward(self, ctx, ctx_tau, dt):
         # ctx: frames up to I0 then from I1 on (gap frames never included); ctx_tau: their times in gap units
@@ -239,7 +244,7 @@ class Student(nn.Module):
         tok, tt = torch.cat(tok, 1), torch.cat(tt, 1)  # (B, slots, h, w, D) in time order, (B, slots)
         x = self.inp(tok.permute(0, 1, 4, 2, 3).flatten(1, 2))
         x = x + self.time(torch.cat([fourier(tt).flatten(1), fourier(dt.reshape(B).log())], -1))[..., None, None]
-        return self.out(self.blocks(x))
+        return self.fine(self.out(self.blocks(x)) + self.pix(ctx[:, T // 2 - 1:T // 2 + 1].flatten(1, 2)))
 
 
 class EventEncoder(nn.Module):
@@ -289,9 +294,11 @@ class EvTween(nn.Module):
         self.tube = {True: "measured", None: False}.get(tube, tube)
         assert self.tube in (False, "measured", "scalar"), "model.tube: measured | scalar | false"
         self.measure_c = measure_c  # thresholds measured from frames + event counts instead of learned
-        # outputs: flows a, b (2K each), visibility (VIS + 1), residual rate kappa (ON / OFF x rise / fall), nu (ON / OFF)
-        self.decoder = Decoder(6, z_dim, 4 * K + VIS + 1 + 6, width, depth)
-        self.student = Student(backbone, pred_dim, pred_depth, patch, lora_rank, lora_blocks, context)
+        # outputs: flows a, b (2K each), visibility (VIS + 1). v8.4: no rate maps; events are crossings of the path + background
+        self.decoder = Decoder(6, z_dim, 4 * K + VIS + 1, width, depth)
+        # v8.4: the student's own decoder, a copy of the teacher's when stage 2 starts; it then reads student codes only
+        self.student_decoder = Decoder(6, z_dim, 4 * K + VIS + 1, width, depth)
+        self.student = Student(backbone, pred_dim, pred_depth, patch, lora_rank, lora_blocks, context, width)
         self.to_z = nn.Conv2d(pred_dim, z_dim, 1)
         self.to_counts = nn.Conv2d(pred_dim, 2 * bins, 1)
         # one sensor and one brightness mapping per dataset (cameras differ), picked by the dataset id of each sample
@@ -302,8 +309,10 @@ class EvTween(nn.Module):
         if self.tube == "scalar":
             self.log_tube = nn.Parameter(torch.zeros(n))              # log factor on the measured tube width
         # sigma_event: threshold spread per event (fraction of c), fixed in the config (None = learned: it then soaks up the
-        # path's errors). nu: background events per pixel per second at z = 0 (the decoder scales it per pixel and polarity)
-        assert nu > 0, "model.nu: background rate at z = 0, > 0"
+        # path's errors). nu: background events per pixel per second; v8.4: times a learned factor per dataset and polarity,
+        # the same for every pixel (a sensor's noise, not a map that can spread events)
+        assert nu > 0, "model.nu: background rate, > 0"
+        self.log_nu = nn.Parameter(torch.zeros(n, 2))
         self.k_fixed, self.nu0 = None if sigma_event is None else sigma_event ** -2, nu
         self.w_rgb = nn.Parameter(torch.tensor([[0.299, 0.587, 0.114]]).log().repeat(n, 1))  # RGB weights (softmax), learned
         self.register_buffer("gammas", torch.tensor(gammas or [gamma], dtype=torch.float32), persistent=False)  # from config
@@ -342,16 +351,12 @@ class EvTween(nn.Module):
             C = torch.where(ok[ds, None], m[ds], C)
         return C, k
 
-    def residual_rate(self, s, slope, dt, nu_scale=1.0, C=None):
-        # residual events per unit tau (they don't reset the pixel), ON and OFF: (B, 2, T, H*W) from the raw path's slope
-        # dL/dtau (B, T, H*W), not the taut path's, so change the tube flattens can still make events where z says so:
-        # (kappa_rise relu(slope) + kappa_fall relu(-slope)) / C_pol + nu_pol dt. C: thresholds (B, 2, 1, H*W) (sampler),
-        # else the sensor's; nu_scale: background as set in a sensor profile (1 = learned)
-        k, nu = s["kappa"].flatten(3), s["nu"].flatten(2) * nu_scale
-        C = self.sensor(s["ds"])[0][:, :, None, None] if C is None else C
-        up, down = F.relu(slope)[:, None], F.relu(-slope)[:, None]
+    def background_rate(self, s, dt, T):
+        # background events per unit tau (they don't reset the pixel), ON and OFF: (B, 2, T, H*W). v8.4: the only events
+        # besides crossings (no slope events)
+        nu = s["nu"].flatten(2)
         dt = torch.as_tensor(dt, dtype=nu.dtype, device=nu.device).view(-1, 1, 1)
-        return (k[:, :, :1] * up + k[:, :, 1:] * down) / C + (nu * dt)[:, :, None]
+        return (nu * dt)[:, :, None].expand(-1, -1, T, -1)
 
     @torch.no_grad()
     def measure_thresholds(self, p, b, pix, pol, momentum=0.99, min_px=100):
@@ -422,6 +427,8 @@ class EvTween(nn.Module):
         # checkpoints from before per-dataset sensors hold one value per parameter: every dataset starts from it
         own = self.state_dict()
         sd = {k: v.expand_as(own[k]).clone() if k in own and v.dim() == 0 and own[k].dim() == 1 else v for k, v in sd.items()}
+        if not any(k.startswith("student_decoder.") for k in sd):  # one decoder (before v8.4): the student decodes with a copy
+            sd.update({"student_" + k: v for k, v in sd.items() if k.startswith("decoder.")})
         return super().load_state_dict(sd, strict=strict)
 
     def frozen(self, name):
@@ -468,20 +475,25 @@ class EvTween(nn.Module):
         return (self.to_z if head == "z" else self.to_counts)(f)
 
     def decode(self, p, z):
-        # path code -> trajectory state used by render() and the residual event rate
+        # teacher code (or z = 0) -> trajectory state used by render() and the background rate
+        return self._state(p, z, self.decoder)
+
+    def decode_student(self, p, z):
+        # v8.4: student code -> trajectory state, through the student's own decoder
+        return self._state(p, z, self.student_decoder)
+
+    def _state(self, p, z, decoder):
         with self._ac(z):
-            out = self.decoder(p["x"], z)
+            out = decoder(p["x"], z)
         H, W, B, K = p["H"], p["W"], z.shape[0], self.K
-        a, b, d, kap, nu = out.float()[..., :H, :W].split([2 * K, 2 * K, VIS + 1, 4, 2], 1)
+        a, b, d = out.float()[..., :H, :W].split([2 * K, 2 * K, VIS + 1], 1)
         bound = lambda x, m: m * torch.tanh(x / m)  # flows stay within +-flow_scale px per term, visibility logits within +-6
         crop = lambda t: t[..., :H, :W]
         return dict(y0=crop(p["y0"]), y1=crop(p["y1"]), ds=p["ds"], cfa=p["cfa"],
                     a=bound(a, self.flow_scale).reshape(B, K, 2, H, W), b=bound(b, self.flow_scale).reshape(B, K, 2, H, W),
                     d=bound(d, 6.0),
-                    # residual events per threshold of raw path change, (B, ON / OFF, rise / fall, H, W): 0.01 at z = 0
-                    kappa=KAPPA0 * bound(kap, 8.0).exp().view(B, 2, 2, H, W),
-                    # background events per pixel per second, (B, ON / OFF, H, W): model.nu split evenly at z = 0
-                    nu=self.nu0 / 2 * bound(nu, 8.0).exp())
+                    # background events per pixel per second, (B, ON / OFF, H, W): model.nu / 2 x the dataset's factor
+                    nu=(self.nu0 / 2 * self.log_nu.exp()[p["ds"]])[:, :, None, None].expand(B, 2, H, W))
 
     def flows(self, s, tau):
         # backward flows from the pixel at time tau to frame 0 / frame 1:

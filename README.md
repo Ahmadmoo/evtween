@@ -5,22 +5,75 @@ Continuous-time event generation from RGB video, **learned from real events**.
 Frames show the endpoints of a motion; events show the path between them.
 A teacher learns a small **path code** `z` from real events. A video world model (V-JEPA 2.1 or LeVJEPA) learns to predict that code from frames alone.
 A physics decoder turns the code into a log-intensity trajectory `L(u, τ)` (the frames warped along learned flows and blended), and a crossing solver emits events with continuous timestamps.
-The pixels see the **least-event path** inside a tube around `L` as wide as the measured frame noise, so noise in the frames makes no crossings.
-**Residual events** come on top at a learned rate per pixel and polarity: a part tied to the slope of the raw path, which fires like a pixel does (each time its running count passes a whole number), and a random background part. The thresholds and the tube width are **measured** from the data, not learned.
+The pixels see the **least-event path** inside a tube around `L` as wide as the measured frame noise times one learned factor per dataset, so noise in the frames makes no crossings.
+v8.4: **every event is a crossing** of that path, plus background noise at one learned rate per dataset and polarity. No rate map spreads events. The thresholds are **measured** from the data, not learned.
 At test time only RGB is needed.
 
 ```
 TRAIN
  I0, I1 + real events in the gap ──> event encoder (teacher) ──> z        (per 8×8 patch)
- context frames, gap never shown  ──> V-JEPA 2.1 + predictor (student) ──> ẑ ≈ z
- z or ẑ + I0, I1 ──> physics decoder ──> L(u,τ) ──> taut path in the noise tube ──> crossings  ─┐
-                                    └──> κ, ν maps ──> residual rate (raw slope of L + background) ┴─> likelihood, x-t / y-t, earth mover's, PMSE
+ context frames, gap never shown  ──> V-JEPA 2.1 + conv head + pixel branch (student) ──> ẑ ≈ z
+ z + I0, I1 ──> teacher's decoder ─┐
+ ẑ + I0, I1 ──> student's decoder ─┴─> L(u,τ) ──> taut path in the noise tube ──> crossings + background
+                                       ──> likelihood, x-t / y-t, earth mover's (time, space), PMSE, photo
 
 TEST
- video ──> student ──> ẑ ──> physics decoder ──> taut path + residual rate ──> crossing solver + sensor ──> events (t, x, y, p)
+ video ──> student ──> ẑ ──> student's decoder ──> taut path ──> crossing solver + sensor + background ──> events (t, x, y, p)
 ```
 
-### This version (`v8.3`)
+### This version (`v8.4`)
+
+Built from `v8.3`, for clean edges and better timing without trading space for time. On toy data, crossings without the tube give the full event count (1.03–1.22× the real one), but the tube cut them to 21–52%: its width is measured on pixels without events, and those still hold real changes below a threshold. On real data the crossings made 30–40% of the events. v8.3's slope events filled the rest from per-pixel rate maps: halos and scatter around edges, and no need for the path to move (toy flows 0.1 px), so the path stayed close to a cross-fade.
+
+| Change | v8.3 | v8.4 | Why |
+|---|---|---|---|
+| Slope events | Per pixel: `κ` (4 decoder maps) × the raw path's slope; most of the events | Gone (decoder outputs, likelihood term, sampler code) | Every event is a crossing of the pixel's own path: no halo, no scatter; events inside the gap must come from the path, so it has to move the edges |
+| Background `ν` | 2 decoder maps per pixel | `model.nu / 2` × one learned factor per dataset and polarity, the same for every pixel | A sensor's noise; no map that can spread events |
+| Tube | Measured width | Measured width × one learned factor per dataset (`model.tube: scalar`, default now) | The likelihood picks the width: too wide misses real events, too narrow fires on frame noise |
+| `photo` | Interp stage only | Every stage, on both decoders' paths (batches with hidden frames, `skip` > 0) | The real frames inside the gap fix where each edge is at each time |
+| Student | Tokens at 1/16 → PixelShuffle to 1/8 | + pixel branch: I0, I1 at full resolution through a conv encoder to 1/8 (last layer starts at 0), then 2 ConvNeXt blocks there | 16 px tokens can't place an edge on the 8 px code grid |
+| Decoders | One, frozen in stage 2 | The student's own copy of the teacher's decoder, trained on student codes in stage 2 (`model.decode_student`). The teacher's stays frozen | The decoder adapts to student codes; the teacher's numbers stay valid |
+| `xt_student` | – | The x-t loss on the student's events too | The teacher's event losses, all of them |
+| `emd` | One distance: along t (ms) + along x, y per x-t bin (px), added 1:1 | `emd_time` (along t per pixel, ms) and `emd_space` (along x, y of the whole gap's counts, px) | Space and time apart: a timing error costs nothing in space (in v8.3 it also cost px in every x-t bin) |
+| Training crops | Retried until busy | 1 in 4 plain random | Quiet scenes too (v8.3: too many events in `pen_03`, `horse_12`) |
+| Defaults | `z_dim` 64, `flow_scale` 64, `pred_dim` 512 | 128, 32, 384 | The v8.3 runs' values |
+
+- The decoder outputs flows and visibility only (`4K + VIS + 1` = 12 channels), so a v8.3 checkpoint can't start v8.4: train from stage 1.
+- Stage 2 copies the teacher's decoder into the student's when `train.init` is not a stage-2 checkpoint. Old checkpoints load with the student decoding through a copy of the one decoder.
+- The log line adds `tube` (the learned factor) and `bg` (background, events / px / s); validation adds `bg_share`, `flow_px` (95th percentile of the path's motion over the gap, px) and `photo_student`.
+- The tube factor starts at 1 (the measured width). Adam moves it at most about `train.lr` per step: on the 800-step toy run it only reached 0.69; a 200k-step run at 2e-4 has room. Watch `tube` in the log.
+- If ON % is off: crossings alone follow the measured thresholds (toy: C_off / C_on 0.9). `model.measure_c: false` lets the likelihood set them.
+- BS-ERGB trains at skip 0, so it gets no `photo`.
+
+```bash
+python train.py train.stage=teacher train.out=runs/teacher_v8.4
+python train.py train.stage=student train.init=runs/teacher_v8.4/last.pt train.out=runs/student_v8.4
+```
+
+Checks (CPU, toy): 800 teacher + 400 student steps from scratch, scored on 3 val sequences × 10 frame pairs. The toy's 800 steps are too few for the tube factor (above), so v8.4 also ran with it starting at ×0.1, where the toy teacher's likelihood is lowest (teacher `nll` at skip 3 with the factor at ×1 / 0.69 / 0.25 / 0.1: 1.62 / 1.12 / 0.74 / 0.72).
+
+Student:
+
+| | count (× GT) | Chamfer | ON % (GT 45.6) | IEI | Fano | PMSE-2 | PMSE-4 |
+|---|---|---|---|---|---|---|---|
+| v8.3 | 0.86 | **1.91** | **46.5** | 0.295 | 0.577 | 0.0133 | 0.0049 |
+| v8.4, tube from the measured width | 0.41 | 2.32 | 42.3 | 0.268 | 0.599 | 0.0128 | 0.0067 |
+| v8.4, tube from ×0.1 | **1.04** | 2.08 | 42.2 | **0.065** | **0.507** | **0.0095** | **0.0024** |
+
+Teacher:
+
+| | count (× GT) | Chamfer | ON % (GT 45.6) | IEI | Fano | PMSE-2 | PMSE-4 |
+|---|---|---|---|---|---|---|---|
+| v8.3 | **0.98** | **1.59** | **44.5** | 0.288 | 0.491 | 0.0124 | 0.0040 |
+| v8.4, tube from the measured width | 0.41 | 2.29 | 42.3 | 0.290 | 0.593 | 0.0126 | 0.0067 |
+| v8.4, tube from ×0.1 | 1.04 | 2.05 | 42.3 | **0.078** | **0.462** | **0.0092** | **0.0023** |
+
+- With the tube settled, timing and PMSE improve a lot (student IEI 0.295 → 0.065), the count is right, and 99% of the events are crossings. Chamfer and ON % get worse.
+- The toy can't show clean edges: every model here, v8.3 included, draws clouds where the real toy events are thin contour lines (the toy decoder is tiny; lowering the threshold noise at generation doesn't change it).
+- The path moves: `flow_px` 1.1–1.9 px (v8.3 toy: flows ~0.1 px).
+- All five stages, `generate.py`, `check.py`, `eval_interp.py --student` and `on_sources.py` run.
+
+### `v8.3` (separate branch)
 
 Built from `v8.2`, for scattered, broken edges. On real data most generated events were drawn per pixel at random (slope + background: 61–80 % of the teacher's events, 71–86 % of the student's), and independent random events can't form lines (v6-wiggle's finding). The likelihood also rewards spreading events where the model is unsure. The model is v8.2's: the sampler draws slope events differently, and two losses are added.
 
@@ -351,28 +404,28 @@ Tube width, no hand-set value:
 | Part | What it does |
 |---|---|
 | Teacher | ConvNeXt encoder: time-binned real events + I0, I1 → `z` on the 8×8 patch grid. Training only |
-| Student | Frozen video backbone on frames before I0 and after I1 (each side encoded alone) + conv head (time slots stacked on channels, ConvNeXt blocks, real frame times and gap length) → `ẑ`; no position code, any image size |
-| Decoder | UNet on I0, I1, features **gated by `z`**: every output is multiplied by a function of `z`, so `z = 0` gives exactly the path with no motion (a cross-fade), `κ = 0.01` and `ν = model.nu`, and the decoder cannot ignore the code |
+| Student | Frozen video backbone on frames before I0 and after I1 (each side encoded alone) + conv head (time slots stacked on channels, ConvNeXt blocks, real frame times and gap length) → `ẑ`; no position code, any image size. v8.4: + pixel branch (I0, I1 at full resolution, conv encoder to the code grid, last layer starts at 0) and 2 ConvNeXt blocks on the code grid |
+| Decoder | UNet on I0, I1, features **gated by `z`**: every output is multiplied by a function of `z`, so `z = 0` gives exactly the path with no motion (a cross-fade), and the decoder cannot ignore the code. Outputs: flows and visibility (v8.4). Two of them: `decoder` for teacher codes, `student_decoder` for student codes (a copy of `decoder` when stage 2 starts; `model.decode`, `model.decode_student`) |
 | Path | Warp both frames with learned time-polynomial flows (`K` terms per frame, no RAFT), blend with a time-varying visibility (sigmoid of a cubic in τ). `L(0)`, `L(1)` equal the frames by construction |
-| Tube | `model.taut`: the least-event path within `ε` of `L` (free ends). `ε = 1.96/√2 · σ_L`: `σ_L` is the frame noise measured per dataset and brightness on pixels without events, so 95% of noise-only pixels fit a flat path. Crossings come from this path (`model.paths`) |
-| Residual events | `model.residual_rate`: per pixel and polarity, `(κ_rise·rise + κ_fall·fall) / C_pol + ν_pol·dt` per unit τ, with rise / fall the slope of the **raw** path `L`. 6 decoder maps: `s["kappa"]` (ON / OFF × rise / fall) and `s["nu"]` (ON / OFF, events per second). They don't reset the pixel |
+| Tube | `model.taut`: the least-event path within `ε` of `L` (free ends). `ε = 1.96/√2 · σ_L`: `σ_L` is the frame noise measured per dataset and brightness on pixels without events, so 95% of noise-only pixels fit a flat path; v8.4 default: × one learned factor per dataset (`model.tube: scalar`). Crossings come from this path (`model.paths`) |
+| Background | `model.background_rate`: `ν_pol·dt` per unit τ, `ν` = `model.nu / 2` × a learned factor per dataset and polarity, the same for every pixel (v8.4; before: slope events and per-pixel maps). It doesn't reset the pixel |
 | Sensor | After each crossing the pixel sets `ref = L` and draws thresholds `X·C` with `X ~ IG(1, k)`. ON fires when the running max of `(L − ref)/C_on` reaches `X_on` (OFF likewise). Thresholds measured per dataset from frame change vs real event counts (`model.measure_c`); threshold spread per event fixed (`model.sigma_event`); no refractory time. Brightness per dataset: learned RGB weights, then `PNG^gamma`; under a Bayer filter (CED) each pixel uses its own channel |
-| Events | `physics.Simulator` samples the same model: exact crossings of the taut path (grid of at least 128 steps, finer where the path is fast; linear pieces) with the random thresholds; slope events per polarity each time their running count passes a whole number; background as a Poisson process. Between gaps the pixel reference moves with the path's free start, so the jump fires nothing. Each event carries its source `s`: 0 crossing, 1 residual (slope), 2 background |
+| Events | `physics.Simulator` samples the same model: exact crossings of the taut path (grid of at least 128 steps, finer where the path is fast; linear pieces) with the random thresholds; background as a Poisson process. Between gaps the pixel reference moves with the path's free start, so the jump fires nothing. Each event carries its source `s`: 0 crossing, 2 background |
 
 ### Losses
 
 | Loss | Stage | Meaning |
 |---|---|---|
-| `nll` | teacher, joint, interp | Likelihood of the real event **times**: crossing hazard of the taut path and residual rate at each event, survival of both thresholds between crossings, after the last event and in silent pixels; the first wait per pixel starts from the stationary state. Which events were crossings is summed over by a forward pass per pixel (`loss.mix`). Every pixel pays for the residual events it expects |
-| `xt` | teacher, joint | Expected vs real ON / OFF events (crossings + residual) on blurred x-t and y-t slices (generalized KL of counts) |
+| `nll` | teacher, joint, interp | Likelihood of the real event **times**: crossing hazard of the taut path and background rate at each event, survival of both thresholds between crossings, after the last event and in silent pixels; the first wait per pixel starts from the stationary state. Which events were crossings is summed over by a forward pass per pixel (`loss.mix`). Every pixel pays for the background events it expects |
+| `xt` | teacher, joint | Expected vs real ON / OFF events (crossings + background) on blurred x-t and y-t slices (generalized KL of counts) |
 | `mask` | teacher, joint | v8.2: second teacher pass on part of the batch with 2–3 of 8 event slices hidden; the x-t loss on the hidden slices only |
-| `emd` | teacher, joint | v8.3: earth mover's distance between expected and real events along t, x, y, per polarity (shapes, per real event) |
+| `emd_time`, `emd_space` | teacher, joint | v8.4: earth mover's distance between expected and real events, per polarity (shapes, per real event): along t per pixel (ms), and along x, y of the whole gap's counts (px) |
 | `pmse` | teacher, joint | v8.3: PMSE of a sampled stream as its expected value (block error + background variance), relative |
 | `sigreg` | teacher, joint | LeJEPA SIGReg on `z`: keeps the code isotropic Gaussian (no collapse, easy to predict later) |
 | `jepa` | student, joint | Student code vs teacher code (`stopgrad` in the student stage) |
 | `nll_student` | student, joint | `nll` with the student's code |
-| `emd_student`, `pmse_student` | student, joint | v8.3: `emd`, `pmse` with the student's code (same weights) |
-| `photo` | interp | `L(τ)` must match the real hidden frames |
+| `xt_student`, `emd_time_student`, `emd_space_student`, `pmse_student`, `photo_student` | student, joint | The teacher's losses on the student's path (same weights; v8.4: all of them) |
+| `photo` | teacher, joint, interp | `L(τ)` must match the real hidden frames (v8.4: every stage; batches with `skip` > 0) |
 
 ---
 
@@ -481,7 +534,7 @@ python train.py train.stage=probe model.backbone=none     train.out=runs/probe_n
 # 1. teacher + decoder on real events
 python train.py train.stage=teacher train.out=runs/teacher
 
-# 2. student (teacher and decoder frozen)
+# 2. student (teacher and its decoder frozen; v8.4: the student's own decoder, a copy of the teacher's, trains)
 python train.py train.stage=student train.init=runs/teacher/last.pt train.out=runs/student
 
 # 3. optional joint fine-tune (small lr)
@@ -503,10 +556,11 @@ python train.py train.stage=interp train.init=runs/student/last.pt data.sets.bse
 | `nll_student` | Student code | Between `nll` and `nll_zero` |
 | `gap` | `nll_student − nll`: in-between information the video cannot predict | Small; report it vs gap length |
 | `xt` | The x-t / y-t loss on the teacher's path | Falls with training |
-| `res_share` | Share of the expected events that are residual events (slope part + background) | Well below 1. Above ~0.8 the crossings matter little (v5.2's texture made 63–81% of the generated events) |
-| `emd`, `emd_student` | v8.3: earth mover's distance per real event (ms along t + px along x and y), teacher's / student's code | Falls with training; the student's above the teacher's |
+| `bg_share` | v8.4: share of the expected events that are background | Small (toy: ~1%); the rest are crossings |
+| `flow_px` | v8.4: 95th percentile of how far the path moves over the gap (px) | Clearly above 0, else the path is a cross-fade |
+| `emd_time`, `emd_space` (+ `_student`) | v8.4: earth mover's distance per real event, along t (ms) and along x, y of the gap's counts (px) | Falls with training; the student's above the teacher's |
 | `pmse`, `pmse_student` | v8.3: expected PMSE of a sample relative to the real blocks' mean square | Falls with training; well below 1 |
-| `photo` | The teacher's path vs the hidden frames (datasets with `skip` > 0) | Falls in the interp stage |
+| `photo`, `photo_student` | The teacher's / student's path vs the hidden frames (datasets with `skip` > 0) | Falls with training |
 | `mask` | v8.2: masked-slice score, the hidden event slices guessed through the decoder | Falls with training |
 
 The run resumes from `train.out/last.pt`. Checkpoints leave out the frozen backbone weights.
@@ -555,25 +609,30 @@ python eval_interp.py --ckpt ... --skip bsergb=3 --crop 4096      # large crop =
 | `data.context` | Frames per side for the student, taken at the gap's own stride, so training sees the same frame spacing as generation (even for V-JEPA 2.1) |
 | `data.bins` | Time bins of the teacher's event input (32, ~1.1 ms each) |
 | `model.backbone` | `vjepa2_1`, `levjepa`, or `none` (no world knowledge) |
-| `model.patch`, `model.z_dim`, `model.enc_depth` | Path code cell (8 px), its size (64), teacher blocks per level (6) |
+| `model.patch`, `model.z_dim`, `model.enc_depth` | Path code cell (8 px), its size (128), teacher blocks per level (6) |
 | `model.depth`, `model.width` | Decoder UNet blocks per level ([4, 4, 12, 8]) and first-level width (64) |
-| `model.pred_dim`, `model.pred_depth` | Student head width (512) and conv blocks (8) |
+| `model.pred_dim`, `model.pred_depth` | Student head width (384) and conv blocks (8) |
 | `model.lora_rank`, `model.lora_blocks`, `train.lora_lr` | LoRA on the video backbone's attention (V-JEPA 2.1 or LeVJEPA; 0 = off; e.g. 16), on the last N blocks (8 of 24), its learning rate × `train.lr` (5) |
-| `model.K`, `model.flow_scale` | Flow terms per frame (2) and the bound of each term (64 px) |
-| `model.tube` | `measured` (width from the frame noise), `scalar` (× one learned factor per dataset), `false` (no tube) |
-| `model.nu` | Background events / px / s at `z = 0`; the decoder scales it per pixel and polarity |
+| `model.K`, `model.flow_scale` | Flow terms per frame (2) and the bound of each term (32 px) |
+| `model.tube` | `scalar` (default: width from the frame noise × one learned factor per dataset), `measured`, `false` (no tube) |
+| `model.nu` | Background events / px / s at the start; × a learned factor per dataset and polarity |
 | `model.sigma_event` | Threshold spread per event, fixed (fraction of c); `null` = learned |
 | `model.measure_c` | Thresholds measured from frame change vs real ON/OFF counts per dataset (`c_init` until the first batch of a dataset) |
 | `loss.xt`, `loss.xt_blur` | Weight of the x-t / y-t loss (2.0; 0 = off) and its blur (2 px, 2 ms) |
 | `loss.mask`, `loss.mask_share`, `loss.mask_slices` | v8.2 masked slices: weight (1.0; 0 = off), share of each batch (0.25), hidden slices per sample (2–3 of 8) |
-| `loss.photo` | Weight of the photometric loss in the interp stage (10) |
+| `loss.photo` | Weight of the photometric loss, every stage (10) |
+| `loss.emd_time`, `loss.emd_space` | Weights of the earth mover's distance along t (ms) and in space (px) (0.02 each) |
 | `loss.mix` | How far back, in events, the likelihood looks for a pixel's last crossing (16; cost grows with it) |
 | `loss.grid` | τ steps of the likelihood path (128) |
-| `sensor.*` | Generation only: profile and overrides (`set`), `max_steps`, `residual_events: false` for crossings only |
+| `sensor.*` | Generation only: profile and overrides (`set`), `max_steps`, `residual_events: false` for crossings only (no background) |
 
 ---
 
 ## 8. Status
+
+Verified here (CPU, toy data), `v8.4`:
+- Crossings make 99% of the events; with the tube settled the count is 1.04× the real one and IEI, Fano and PMSE improve on v8.3 (see the v8.4 section); Chamfer and ON % get worse.
+- All five stages, `generate.py`, `check.py`, `eval_interp.py --student`; old checkpoints load (the student decodes with a copy of the one decoder).
 
 Verified here (CPU, toy data), `v8`:
 - Sampler and likelihood are the same model on a moving path; the nll is lowest at the true threshold, `κ` and `ν`.
@@ -594,5 +653,5 @@ Not tested here: real data on GPU, pretrained weight downloads, the LeVJEPA wrap
 
 Known limits:
 - The sensor model ignores low-light bandwidth; the likelihood reads `L` on a τ grid (`loss.grid`) with linear interpolation.
-- The noise table uses pixels without events; tiny real changes below the threshold are counted as noise, so `σ_L` is slightly too large. In v7 nothing learned narrows the tube (unless `model.tube: scalar`); the residual rate makes the events of changes the tube flattens.
-- The likelihood scores slope events as a Poisson process, the sampler fires them on schedule (v8.3): same expected count, more regular timing than the likelihood assumes. The background is Poisson in both.
+- The noise table uses pixels without events; real changes below the threshold are counted as noise, so `σ_L` is too large (toy: the likelihood is lowest near ×0.1). v8.4 learns one factor per dataset on it; it needs a few thousand steps to settle.
+- v8.4 makes only crossings and background: changes the frames don't show (fine detail, flicker) make no events, as in frame-based simulators.

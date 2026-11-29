@@ -17,8 +17,8 @@ from model import build_model
 # interp: the teacher alone (decoder, sensor and student frozen), for frame interpolation
 TRAIN = {"probe": ("student.", "to_counts."),
          "teacher": ("teacher.", "decoder.", "log_", "w_rgb"),
-         "student": ("student.", "to_z."),
-         "joint": ("teacher.", "decoder.", "student.", "to_z.", "log_", "w_rgb"),
+         "student": ("student.", "to_z.", "student_decoder."),  # v8.4: the student's own decoder learns student codes
+         "joint": ("teacher.", "decoder.", "student.", "to_z.", "student_decoder.", "log_", "w_rgb"),
          "interp": ("teacher.",)}
 
 
@@ -72,6 +72,8 @@ if T.get("init"):  # parts whose size changed (e.g. a wider student) start fresh
     model.load_state_dict({k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}, strict=False)
     if rank == 0 and skip:
         print("init: size changed, not loaded:", skip, flush=True)
+    if stage in ("student", "joint") and ck0.get("cfg", {}).get("train", {}).get("stage") not in ("student", "joint"):
+        model.student_decoder.load_state_dict(model.decoder.state_dict())  # v8.4: the student's decoder starts as the teacher's
 for n, p in model.named_parameters():
     p.requires_grad = n.startswith(TRAIN[stage]) and not model.frozen(n) and not model.fixed(n)
 params = [p for n, p in model.named_parameters() if p.requires_grad and ".lora_" not in n]
@@ -154,7 +156,8 @@ while step < T["steps"]:
             C, K = (v[0] for v in model.sensor(batch["ds"][:1]))
             sec = (time.time() - tic) / n_log  # per step since the last log line (validation left out)
             print(f"[{stage}] step {step} {list(D['sets'])[d]} loss {loss.item():.4f} {msg} c {C[0].item():.3f} r {(C[1] / C[0]).item():.3f} "
-                  f"k {K.item():.2f} "
+                  f"k {K.item():.2f} tube {model.log_tube[d].exp().item() if model.tube == 'scalar' else 1.0:.2f} "
+                  f"bg {model.nu0 / 2 * model.log_nu[d].exp().sum().item():.3f} "  # v8.4: tube factor, background (/px/s)
                   f"gn {gnorm.item():.2f} lr {lr_at(step):.1e} | {T['batch'] * (dist.get_world_size() if ddp else 1) / sec:.1f} samples/s "
                   f"ETA {timedelta(seconds=int((T['steps'] - step) * sec))}", flush=True)
             tic, n_log = time.time(), 0
