@@ -3,8 +3,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# official V-JEPA 2.1 ViT-L checkpoint (the hub file in facebookresearch/vjepa2 points its downloads to localhost)
-VJEPA21_URL = "https://dl.fbaipublicfiles.com/vjepa2/vjepa2_1_vitl_dist_vitG_384.pt"
+# official V-JEPA 2.1 ViT-B checkpoint, distilled from ViT-G (the hub file in facebookresearch/vjepa2 points its downloads
+# to localhost). v8.41: ViT-B/16 (87M, 768 channels, 12 blocks) instead of ViT-L/16 (305M, 1024, 24)
+VJEPA21_URL = "https://dl.fbaipublicfiles.com/vjepa2/vjepa2_1_vitb_dist_vitG_384.pt"
 LEVJEPA_ID = "galilai-group/LeVJEPA-VideoMix-Large"
 NOISE_BINS = 16  # brightness bins of the measured frame noise (tube width)
 C_RANGE = (0.5, 2.0)  # |L1 - L0| of the pixels that measure the thresholds: above the frame noise, below the sensor's speed limit
@@ -175,7 +176,7 @@ class Backbone(nn.Module):
         super().__init__()
         self.kind = kind
         if kind == "vjepa2_1":
-            self.net, _ = torch.hub.load("facebookresearch/vjepa2", "vjepa2_1_vit_large_384", pretrained=False)
+            self.net, _ = torch.hub.load("facebookresearch/vjepa2", "vjepa2_1_vit_base_384", pretrained=False)
             sd = torch.hub.load_state_dict_from_url(VJEPA21_URL, map_location="cpu")["ema_encoder"]
             self.net.load_state_dict({k.replace("module.", "").replace("backbone.", ""): v for k, v in sd.items()})
             self.tubelet, self.dim = 2, self.net.embed_dim

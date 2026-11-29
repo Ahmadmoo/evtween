@@ -21,7 +21,27 @@ TEST
  video ──> student ──> ẑ ──> student's decoder ──> taut path ──> crossing solver + sensor + background ──> events (t, x, y, p)
 ```
 
-### This version (`v8.4`)
+### This version (`v8.41`)
+
+`v8.4` with a smaller frozen video backbone: V-JEPA 2.1 **ViT-B/16** (87M parameters, 768 channels, 12 blocks) instead of ViT-L/16 (305M, 1024, 24). Same checkpoint family (distilled from ViT-G, 384 px, patch 16, tubelet 2), loaded with the authors' code (`vjepa2_1_vit_base_384`, `vjepa2_1_vitb_dist_vitG_384.pt`). Nothing else changes: the student's input layer reads 4 × 768 channels (1.2M parameters at `pred_dim` 384, was 1.6M).
+
+| | ViT-B/16 | ViT-L/16 |
+|---|---|---|
+| Parameters | 87M | 305M |
+| Channels, blocks | 768, 12 | 1024, 24 |
+| Token grid | 1/16 | 1/16 |
+
+- `model.lora_blocks` (8) still fits: ViT-B has 12 blocks.
+- Checked here (CPU, toy): student steps with the ViT-B encoder built from the authors' repo (random weights: the checkpoint host isn't reachable from this machine), input layer 4 × 768 → `pred_dim`.
+
+```bash
+python train.py train.stage=teacher train.out=runs/teacher_v8.41
+python train.py train.stage=student train.init=runs/teacher_v8.41/last.pt train.out=runs/student_v8.41
+```
+
+The teacher doesn't use the backbone, so a `v8.4` teacher works too: `train.init=runs/teacher_v8.4/last.pt`.
+
+### `v8.4` (separate branch)
 
 Built from `v8.3`, for clean edges and better timing without trading space for time. On toy data, crossings without the tube give the full event count (1.03–1.22× the real one), but the tube cut them to 21–52%: its width is measured on pixels without events, and those still hold real changes below a threshold. On real data the crossings made 30–40% of the events. v8.3's slope events filled the rest from per-pixel rate maps: halos and scatter around edges, and no need for the path to move (toy flows 0.1 px), so the path stayed close to a cross-fade.
 
