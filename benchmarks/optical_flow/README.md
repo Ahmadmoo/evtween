@@ -23,9 +23,14 @@ bash benchmarks/optical_flow/run_phase1.sh            # download, prepare, smoke
 ```
 or step by step:
 ```bash
-# 1. download from the MVSEC Google Drive folders (5 data hdf5 + ground-truth flow) -> .../evtween/data/mvsec_raw/
-#    needs: pip install "gdown>=5" h5py
+# 1. download -> .../evtween/data/mvsec_raw/   (needs: pip install rosbags h5py "gdown>=5")
+#    data: ROS bags from the MVSEC lab server (no quota, resumable), converted to <seq>_data.hdf5 (bag deleted after);
+#    ground-truth flow: Google Drive, evaluation sequences only (training is self-supervised)
 python benchmarks/optical_flow/download_mvsec.py --dest /u/marmary/airlab_v2e/evtween/data
+#    optional check of the converter: indoor_flying2 exists both ways
+python benchmarks/optical_flow/download_mvsec.py --dest /tmp/mvsec_check --sequences indoor_flying2 --flow-sequences
+python benchmarks/optical_flow/mvsec_bag.py compare /tmp/mvsec_check/mvsec_raw/indoor_flying2_data.hdf5 \
+    /u/marmary/airlab_v2e/evtween/data/mvsec_raw/indoor_flying2_data.hdf5
 
 # 2. convert -> /u/marmary/airlab_v2e/evtween/data/mvsec/{train,test}/<sequence>/ (frames, frame_ts, ev_*.npy)
 python benchmarks/optical_flow/prepare_mvsec.py --src /u/marmary/airlab_v2e/evtween/data

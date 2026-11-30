@@ -1,11 +1,14 @@
 """Offline tests for the optical-flow Phase 1 scripts (no internet, no h5py, no GPU):
     python -m pytest benchmarks/optical_flow/test_phase1.py -q
 """
+import http.server
 import importlib
 import json
 import os
 from pathlib import Path
+import struct
 import sys
+import threading
 import types
 
 import numpy as np
@@ -18,22 +21,55 @@ sys.path.insert(0, str(HERE.parent / "event_generation"))
 import download_mvsec as dm  # noqa: E402
 import prepare_mvsec as pm  # noqa: E402
 import check_flow_events as cf  # noqa: E402
+import mvsec_bag as mb  # noqa: E402
 
 
 # ---------------------------------------------------------------- a fake MVSEC file (h5py replaced by numpy)
 
+class _WData:
+    def __init__(self, arr):
+        self.arr = arr
+        self.shape = arr.shape
+
+    def resize(self, n, axis=0):
+        grown = np.zeros((n, *self.arr.shape[1:]), self.arr.dtype)
+        grown[:len(self.arr)] = self.arr
+        self.arr, self.shape = grown, grown.shape
+
+    def __setitem__(self, key, value):
+        self.arr[key] = value
+
+
+class _WGroup(dict):
+    def create_dataset(self, name, shape=None, maxshape=None, dtype=None, chunks=None, data=None):
+        self[name] = _WData(np.asarray(data) if data is not None else np.zeros(shape, dtype))
+        return self[name]
+
+
 def fake_h5py(monkeypatch):
-    """h5py.File(path) -> nested dicts of numpy arrays read from an .npz written by write_fake."""
+    """h5py replaced by .npz files: File(path) reads {image_raw, image_raw_ts, events} as davis/<cam>/...,
+    File(path, "w") writes what create_group("davis/<cam>") / create_dataset received."""
     class File(dict):
         def __init__(self, path, mode="r"):
-            with np.load(path, allow_pickle=False) as z:
-                left = {k: z[k] for k in z.files}
-            super().__init__(davis={"left": left})
+            super().__init__()
+            self.path, self.mode, self.attrs, self.groups = str(path), mode, {}, {}
+            if mode == "r":
+                with np.load(path, allow_pickle=False) as z:
+                    left = {k: z[k] for k in z.files}
+                self["davis"] = {"left": left}
+
+        def create_group(self, name):
+            self.groups[name] = _WGroup()
+            return self.groups[name]
 
         def __enter__(self):
             return self
 
         def __exit__(self, *exc):
+            if self.mode == "w" and not exc[0]:
+                (group,) = self.groups.values()
+                np.savez(self.path + ".npz", **{k: d.arr for k, d in group.items()})
+                os.replace(self.path + ".npz", self.path)
             return False
 
     module = types.SimpleNamespace(File=File)
@@ -173,14 +209,16 @@ def test_download_from_drive(tmp_path, monkeypatch):
                                     ("indoor_flying/indoor_flying1_gt.hdf5", "G1")],
                dm.FOLDERS["flow"]: [("indoor_flying1_gt_flow_dist.npz", "F1")]}
     calls = fake_gdown(monkeypatch, folders, {"D1": data, "F1": flow})
-    folder = dm.main(["--dest", str(tmp_path / "dest"), "--sequences", "indoor_flying1"])
+    folder = dm.main(["--dest", str(tmp_path / "dest"), "--sequences", "indoor_flying1", "--source", "drive",
+                      "--flow-sequences", "indoor_flying1"])
     assert folder == tmp_path / "dest" / "mvsec_raw"
     assert (folder / "indoor_flying1_data.hdf5").read_bytes() == data
     assert (folder / "indoor_flying1_gt_flow_dist.npz").read_bytes() == flow
     assert sorted(calls) == ["D1", "F1"] and not list(folder.glob("*.part"))
     # second run: nothing downloaded, files only checked
     calls.clear()
-    assert dm.main(["--dest", str(tmp_path / "dest"), "--sequences", "indoor_flying1"]) == folder and not calls
+    assert dm.main(["--dest", str(tmp_path / "dest"), "--sequences", "indoor_flying1", "--source", "drive",
+                    "--flow-sequences", "indoor_flying1"]) == folder and not calls
 
 
 def test_download_failures_reported(tmp_path, monkeypatch, capsys):
@@ -188,7 +226,8 @@ def test_download_failures_reported(tmp_path, monkeypatch, capsys):
     folders = {dm.FOLDERS["data"]: [("outdoor_day1_data.hdf5", "D1"), ("outdoor_day2_data_v2.hdf5", "X")],
                dm.FOLDERS["flow"]: [("outdoor_day1_gt_flow_dist.npz", "F1")]}
     fake_gdown(monkeypatch, folders, {}, html={"D1"})
-    assert dm.main(["--dest", str(tmp_path), "--sequences", "outdoor_day1", "outdoor_day2"]) is None
+    assert dm.main(["--dest", str(tmp_path), "--sequences", "outdoor_day1", "outdoor_day2", "--source", "drive",
+                    "--flow-sequences", "outdoor_day1"]) is None
     err = capsys.readouterr().err
     assert "web page instead of the file" in err          # quota page is not kept as the file
     assert "similar: ['outdoor_day2_data_v2.hdf5']" in err  # name mismatch is shown
@@ -216,6 +255,206 @@ def test_bad_flow_file_rejected(tmp_path):
     np.savez(bad, timestamps=np.arange(2.0))
     with pytest.raises(ValueError):
         dm.check_file(bad, "flow")
+
+
+# ---------------------------------------------------------------- ROS bag route
+
+def header(stamp, frame="davis"):
+    secs, nsecs = int(stamp), int(round((stamp - int(stamp)) * 1e9))
+    return struct.pack("<IIII", 7, secs, nsecs, len(frame)) + frame.encode()
+
+
+def event_msg(stamp, ev):
+    """ev: (N, 4) rows [x, y, t, p] -> raw dvs_msgs/EventArray."""
+    body = b"".join(struct.pack("<HHIIB", int(x), int(y), int(t), int(round((t - int(t)) * 1e9)), int(p > 0))
+                    for x, y, t, p in ev)
+    return header(stamp) + struct.pack("<III", 26, 34, len(ev)) + body
+
+
+def image_msg(stamp, img, pad=0):
+    h, w = img.shape
+    rows = np.concatenate([img, np.zeros((h, pad), np.uint8)], axis=1) if pad else img
+    enc = b"mono8"
+    return (header(stamp) + struct.pack("<III", h, w, len(enc)) + enc
+            + struct.pack("<BII", 0, w + pad, rows.size) + rows.tobytes())
+
+
+def fake_bag_messages(n_images=6, per_msg=50, seed=1):
+    rng = np.random.default_rng(seed)
+    t0 = 1506117000.0
+    images, stamps, events, stream = [], [], [], []
+    for k in range(n_images):
+        img = rng.integers(0, 255, (26, 34), dtype=np.uint8)
+        stamp = t0 + k * 0.03 + 0.0001234
+        ev = np.stack([rng.integers(0, 34, per_msg), rng.integers(0, 26, per_msg),
+                       np.sort(stamp + rng.uniform(0, 0.03, per_msg)), rng.choice([-1.0, 1.0], per_msg)], 1)
+        stream += [("/davis/left/image_raw", image_msg(stamp, img, pad=2 if k == 0 else 0)),
+                   ("/davis/left/events", event_msg(stamp, ev)),
+                   ("/davis/right/events", event_msg(stamp, ev[:3]))]
+        images.append(img)
+        stamps.append(stamp)
+        events.append(ev)
+    return stream, np.stack(images), np.asarray(stamps), np.concatenate(events)
+
+
+def fake_rosbags(monkeypatch, stream, new_api=True):
+    class Conn:
+        def __init__(self, topic):
+            self.topic = topic
+
+    conns = {t: Conn(t) for t in dict.fromkeys(t for t, _ in stream)}
+
+    class Reader:
+        def __init__(self, path):
+            assert Path(path).is_file()
+            self.connections = list(conns.values())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        if new_api:
+            def messages(self, connections=None):
+                keep = {c.topic for c in connections} if connections else set(conns)
+                for i, (t, raw) in enumerate(stream):
+                    if t in keep:
+                        yield conns[t], i, raw
+        else:
+            def messages(self):
+                for i, (t, raw) in enumerate(stream):
+                    yield conns[t], i, raw
+
+    rosbag1 = types.SimpleNamespace(Reader=Reader)
+    monkeypatch.setitem(sys.modules, "rosbags", types.SimpleNamespace(rosbag1=rosbag1))
+    monkeypatch.setitem(sys.modules, "rosbags.rosbag1", rosbag1)
+
+
+def test_parse_messages():
+    stream, images, stamps, events = fake_bag_messages(n_images=2, per_msg=5)
+    stamp, img = mb.parse_image(stream[0][1])  # first image has 2 bytes of row padding
+    assert np.array_equal(img, images[0]) and abs(stamp - stamps[0]) < 1e-6
+    ev = mb.parse_events(stream[1][1])
+    assert ev.shape == (5, 4) and np.array_equal(ev[:, :2], events[:5, :2])
+    assert np.allclose(ev[:, 2], events[:5, 2], atol=2e-9) and np.array_equal(ev[:, 3], events[:5, 3])
+    with pytest.raises(ValueError):
+        mb.parse_events(stream[1][1][:-4])
+
+
+@pytest.mark.parametrize("new_api", [True, False])
+def test_convert_and_compare(tmp_path, monkeypatch, new_api):
+    fake_h5py(monkeypatch)
+    stream, images, stamps, events = fake_bag_messages()
+    fake_rosbags(monkeypatch, stream, new_api)
+    bag = tmp_path / "x_data.bag"
+    bag.write_bytes(b"bag")
+    monkeypatch.setattr(mb, "FLUSH", 70)  # several writes
+    out = tmp_path / "x_data.hdf5"
+    info = mb.convert(bag, out)
+    assert info["images"] == 6 and info["events"] == len(events) and not out.with_name(out.name + ".part").exists()
+    with np.load(out) as z:
+        assert np.array_equal(z["image_raw"], images) and np.allclose(z["image_raw_ts"], stamps, atol=1e-6)
+        assert np.allclose(z["events"], events, atol=1e-6)
+    # MVSEC's own file of the same data compares equal; a changed one does not
+    ref = tmp_path / "ref.hdf5"
+    np.savez(str(ref) + ".npz", image_raw=images, image_raw_ts=stamps, events=events)
+    os.replace(str(ref) + ".npz", ref)
+    assert mb.compare(out, ref) == []
+    changed = events.copy()
+    changed[5, 0] += 1
+    np.savez(str(ref) + ".npz", image_raw=images, image_raw_ts=stamps, events=changed)
+    os.replace(str(ref) + ".npz", ref)
+    assert mb.compare(out, ref)
+
+
+def test_convert_missing_topic(tmp_path, monkeypatch):
+    fake_h5py(monkeypatch)
+    stream, *_ = fake_bag_messages(n_images=1)
+    fake_rosbags(monkeypatch, [m for m in stream if m[0] != "/davis/left/image_raw"])
+    (tmp_path / "b.bag").write_bytes(b"x")
+    with pytest.raises(ValueError, match="not in the bag"):
+        mb.convert(tmp_path / "b.bag", tmp_path / "b.hdf5")
+
+
+class BagHandler(http.server.BaseHTTPRequestHandler):
+    files = {}
+    cut = None
+
+    def do_HEAD(self):  # noqa: N802
+        data = self.files.get(self.path)
+        if data is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+
+    def do_GET(self):  # noqa: N802
+        data = self.files.get(self.path)
+        if data is None:
+            self.send_error(404)
+            return
+        start = 0
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            start = int(rng[6:].split("-")[0])
+        body = data[start:]
+        self.send_response(206 if start else 200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if BagHandler.cut is not None:  # drop the connection once, half way
+            body, BagHandler.cut = body[:BagHandler.cut], None
+            self.wfile.write(body)
+            self.wfile.flush()
+            self.connection.close()
+            return
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def bag_server():
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BagHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    httpd.shutdown()
+
+
+def test_download_bag_route(tmp_path, monkeypatch, bag_server):
+    fake_h5py(monkeypatch)
+    stream, images, stamps, events = fake_bag_messages()
+    fake_rosbags(monkeypatch, stream)
+    monkeypatch.setattr(dm.time, "sleep", lambda s: None)
+    payload = os.urandom(300_000)
+    BagHandler.files = {"/outdoor_day/outdoor_day2_data.bag": payload}
+    BagHandler.cut = 100_000
+    calls = fake_gdown(monkeypatch, {}, {})
+    folder = dm.main(["--dest", str(tmp_path), "--sequences", "outdoor_day2", "--bag-url", bag_server,
+                      "--flow-sequences"])
+    assert folder == tmp_path / "mvsec_raw"
+    target = folder / "outdoor_day2_data.hdf5"
+    with np.load(target) as z:
+        assert z["image_raw"].shape == (6, 26, 34) and len(z["events"]) == len(events)
+    assert not (folder / "outdoor_day2_data.bag").exists()  # deleted after conversion
+    # no flow asked for: Drive never called; by default flow is fetched for the evaluation sequences only
+    assert calls == [] and "outdoor_day2" not in dm.TEST
+    # --keep-bag keeps it; the resumed download gave the exact bytes
+    target.unlink()
+    BagHandler.cut = None
+    dm.main(["--dest", str(tmp_path), "--sequences", "outdoor_day2", "--bag-url", bag_server, "--keep-bag",
+             "--flow-sequences"])
+    assert (folder / "outdoor_day2_data.bag").read_bytes() == payload and target.is_file()
+
+
+def test_download_bag_missing(tmp_path, monkeypatch, bag_server, capsys):
+    BagHandler.files = {}
+    fake_gdown(monkeypatch, {}, {})
+    assert dm.main(["--dest", str(tmp_path), "--sequences", "indoor_flying1", "--flow-sequences",
+                    "--bag-url", bag_server]) is None
+    assert "404" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------- generator: new Evtween versions, sensor rows

@@ -1,31 +1,36 @@
 """Download the MVSEC sequences used by the optical-flow benchmark (FracEvent's protocol).
 
-The MVSEC download page (https://daniilidis-group.github.io/mvsec/download/) serves ROS bags from
-visiondata.cis.upenn.edu, but the HDF5 versions and the optical-flow ground truth only from Google Drive:
-  HDF5 files (all sequences)          https://drive.google.com/drive/folders/1rwyRk26wtWeRgrAx_fgPc-ubUzTFThkV
-  flow ground truth (*_gt_flow_dist)  https://drive.google.com/drive/folders/1XS0AQTuCwUaWOmtjyJWRHkbXjj_igJLp
-This script lists those folders with gdown (pip install "gdown>=5"), then downloads only the files needed:
-  <seq>_data.hdf5          APS frames + timestamps + events
-  <seq>_gt_flow_dist.npz   ground-truth optical flow (EV-FlowNet, Zhu et al. 2018)
-Default sequences: outdoor_day2 (training) and outdoor_day1, indoor_flying1-3 (evaluation).
+Data (frames + events), default --source bag: the ROS bags on the MVSEC lab server (no download quota,
+resumable), https://visiondata.cis.upenn.edu/mvsec/<scene>/<seq>_data.bag, converted by mvsec_bag.py into
+<seq>_data.hdf5 with the layout of MVSEC's own HDF5 files (the bag is deleted afterwards unless --keep-bag).
+--source drive takes MVSEC's HDF5 files from Google Drive instead (often throttled for large files).
 
+Ground-truth flow (<seq>_gt_flow_dist.npz, EV-FlowNet, Zhu et al. 2018) exists only on Google Drive:
+  https://drive.google.com/drive/folders/1XS0AQTuCwUaWOmtjyJWRHkbXjj_igJLp   (listed with gdown >= 5)
+It is needed only for the evaluation sequences (training is self-supervised, as in FracEvent), so by default
+it is fetched for outdoor_day1 and indoor_flying1-3 only (--flow-sequences).
+
+Default sequences: outdoor_day2 (training) and outdoor_day1, indoor_flying1-3 (evaluation).
   * files already in place are not downloaded again, only opened once (hdf5 groups / npz keys);
-  * interrupted downloads resume (gdown resume); a file that cannot be opened is moved aside as .bad;
-  * Google Drive sometimes refuses large files for a while ("too many users have viewed or downloaded");
-    then rerun later, or download the file in a browser into <dest>/mvsec_raw/ and rerun: it is then only
-    checked.
+  * interrupted downloads resume (rerun the same command); a file that cannot be opened is moved aside (.bad);
+  * Google Drive sometimes refuses a file for a while ("too many users have viewed or downloaded"): rerun
+    later, or sign in (gdown reads ~/.cache/gdown/cookies.txt), or download it in a browser into
+    <dest>/mvsec_raw/ and rerun: it is then only checked.
 
 Example:
-  pip install "gdown>=5" h5py
+  pip install rosbags h5py "gdown>=5"
   python benchmarks/optical_flow/download_mvsec.py --dest /u/marmary/airlab_v2e/evtween/data
-  -> /u/marmary/airlab_v2e/evtween/data/mvsec_raw/outdoor_day2_data.hdf5, outdoor_day2_gt_flow_dist.npz, ...
+  -> /u/marmary/airlab_v2e/evtween/data/mvsec_raw/outdoor_day2_data.hdf5, outdoor_day1_gt_flow_dist.npz, ...
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import time
+import urllib.error
+import urllib.request
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parents[1]
@@ -34,6 +39,8 @@ FOLDERS = {"data": "1rwyRk26wtWeRgrAx_fgPc-ubUzTFThkV", "flow": "1XS0AQTuCwUaWOm
 PAGE = "https://daniilidis-group.github.io/mvsec/download/"
 TRAIN = ("outdoor_day2",)
 TEST = ("outdoor_day1", "indoor_flying1", "indoor_flying2", "indoor_flying3")
+BAGS = "https://visiondata.cis.upenn.edu/mvsec"
+CHUNK = 8 << 20
 
 
 def folder_url(folder_id):
@@ -96,6 +103,119 @@ def list_folder(folder_id):
     return out
 
 
+def scene(seq):
+    """outdoor_day2 -> outdoor_day, indoor_flying1 -> indoor_flying."""
+    return seq.rstrip("0123456789")
+
+
+def bag_url(seq, base=BAGS):
+    return f"{base}/{scene(seq)}/{seq}_data.bag"
+
+
+def human(n):
+    if n is None:
+        return "unknown size"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def remote_size(url, timeout=30):
+    """Content-Length of url (None if the server does not say); raises if the file is not there."""
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "evtween-benchmark"})
+    with urllib.request.urlopen(request, timeout=timeout) as resp:
+        length = resp.headers.get("Content-Length")
+        return int(length) if length else None
+
+
+def http_download(url, dest, size, retries=30, timeout=60, report_every=60.0):
+    """Resumable download into dest (through dest.part)."""
+    dest = Path(dest)
+    part = dest.with_name(dest.name + ".part")
+    for attempt in range(1, retries + 1):
+        have = part.stat().st_size if part.is_file() else 0
+        if size is not None and have == size:
+            break
+        if size is not None and have > size:
+            part.unlink()
+            have = 0
+        headers = {"User-Agent": "evtween-benchmark"}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+                mode = "ab" if have and resp.status == 206 else "wb"
+                if have and mode == "wb":
+                    print("  server ignored the resume request; restarting", flush=True)
+                    have = 0
+                print(f"{dest.name}: {'resuming at ' + human(have) if have else 'starting'} ({human(size)})",
+                      flush=True)
+                start = last = time.monotonic()
+                got = 0
+                with part.open(mode) as out:
+                    while True:
+                        block = resp.read(CHUNK)
+                        if not block:
+                            break
+                        out.write(block)
+                        got += len(block)
+                        now = time.monotonic()
+                        if now - last >= report_every:
+                            rate = got / (now - start)
+                            done = have + got
+                            tail = (f" ({100 * done / size:.1f}%), ETA {int((size - done) / rate // 60)} min"
+                                    if size and rate else "")
+                            print(f"  {dest.name}: {human(done)}{tail}, {human(rate)}/s", flush=True)
+                            last = now
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            wait = min(60, 5 * attempt)
+            print(f"  {dest.name}: interrupted ({exc}); retry {attempt}/{retries} in {wait}s", flush=True)
+            time.sleep(wait)
+            continue
+        if size is None or part.stat().st_size == size:
+            break
+    else:
+        raise RuntimeError(f"Download incomplete after {retries} attempts; rerun to resume ({part})")
+    if size is not None and part.stat().st_size != size:
+        raise RuntimeError(f"{part}: {part.stat().st_size} bytes, expected {size}; rerun to resume")
+    os.replace(part, dest)
+    return dest
+
+
+def fetch_bag(seq, target, base=BAGS, keep_bag=False, camera="left"):
+    """<seq>_data.bag from the lab server -> target (<seq>_data.hdf5)."""
+    sys.path.insert(0, str(HERE))
+    import mvsec_bag
+    bag = target.with_name(f"{seq}_data.bag")
+    if not bag.is_file():
+        url = bag_url(seq, base)
+        size = remote_size(url)
+        free = shutil.disk_usage(target.parent).free
+        print(f"{bag.name}: {url} ({human(size)}; {human(free)} free)", flush=True)
+        if size and free < 2 * size:  # bag + converted hdf5 (smaller than the bag)
+            raise RuntimeError(f"not enough free space in {target.parent} for {bag.name} and its conversion")
+        http_download(url, bag, size)
+    print(f"{bag.name}: converting {camera} camera -> {target.name}", flush=True)
+    summary = mvsec_bag.convert(bag, target, camera)
+    print(f"{target.name}: {summary['images']} images {summary['shape']}, {summary['events']:,} events "
+          f"({summary['seconds']} s)", flush=True)
+    check_one(target, "data")
+    if not keep_bag:
+        bag.unlink()
+    return target
+
+
+def check_one(target, kind):
+    try:
+        print(f"{target.name}: {check_file(target, kind)}", flush=True)
+    except Exception:
+        bad = target.with_name(target.name + ".bad")
+        os.replace(target, bad)
+        print(f"{target.name}: could not be opened; moved to {bad.name}. Rerun to make it again.", flush=True)
+        raise
+
+
 def check_file(path, kind):
     """Open the file once: npz keys, or hdf5 groups if h5py is installed. Returns a short summary."""
     path = Path(path)
@@ -139,13 +259,7 @@ def fetch(file_id, target, kind):
         part.unlink()
         raise RuntimeError("Google Drive returned a web page instead of the file (download quota); rerun later")
     os.replace(part, target)
-    try:
-        print(f"{target.name}: {check_file(target, kind)}", flush=True)
-    except Exception:
-        bad = target.with_name(target.name + ".bad")
-        os.replace(target, bad)
-        print(f"{target.name}: could not be opened; moved to {bad.name}. Rerun to download it again.", flush=True)
-        raise
+    check_one(target, kind)
     return target
 
 
@@ -153,17 +267,24 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--dest", default=str(LAB / "evtween" / "data"),
                    help="Data root; files go to <dest>/mvsec_raw/ (default: <lab>/evtween/data)")
-    p.add_argument("--sequences", nargs="+", default=[*TRAIN, *TEST])
+    p.add_argument("--sequences", nargs="+", default=[*TRAIN, *TEST], help="Sequences whose data to get")
+    p.add_argument("--flow-sequences", nargs="*", default=list(TEST),
+                   help="Sequences whose ground-truth flow to get (default: the evaluation sequences)")
     p.add_argument("--kinds", nargs="+", default=["data", "flow"], choices=("data", "flow"),
-                   help="data: frames + events (hdf5); flow: ground-truth flow (npz)")
-    p.add_argument("--list", action="store_true", help="Only list the Drive folders and what would be downloaded")
+                   help="data: frames + events; flow: ground-truth flow (npz)")
+    p.add_argument("--source", default="bag", choices=("bag", "drive"),
+                   help="where the data comes from: bag = lab server + conversion (default), drive = Google Drive")
+    p.add_argument("--keep-bag", action="store_true", help="Keep the .bag after converting it")
+    p.add_argument("--bag-url", default=BAGS, help="Base URL of the bags")
+    p.add_argument("--list", action="store_true", help="Only show what would be downloaded")
     args = p.parse_args(argv)
     folder = Path(args.dest).expanduser() / "mvsec_raw"
     folder.mkdir(parents=True, exist_ok=True)
 
     failures, todo = [], []
     for kind in args.kinds:
-        wanted = [(seq, folder / filename(seq, kind)) for seq in args.sequences]
+        seqs = args.sequences if kind == "data" else args.flow_sequences
+        wanted = [(seq, folder / filename(seq, kind)) for seq in seqs]
         for seq, target in wanted:
             if target.is_file():
                 try:
@@ -172,6 +293,17 @@ def main(argv=None):
                     failures.append(f"{target.name}: present but cannot be opened ({exc}); delete it and rerun")
         missing = [(seq, target) for seq, target in wanted if not target.is_file()]
         if not missing:
+            continue
+        if kind == "data" and args.source == "bag":
+            for seq, target in missing:
+                try:
+                    size = None if target.with_name(f"{seq}_data.bag").is_file() else remote_size(
+                        bag_url(seq, args.bag_url))
+                    print(f"{target.name}: from {bag_url(seq, args.bag_url)} ({human(size) if size else 'bag here'})",
+                          flush=True)
+                    todo.append(("bag", seq, target, kind))
+                except Exception as exc:
+                    failures.append(f"{target.name}: {bag_url(seq, args.bag_url)}: {exc}")
             continue
         try:
             listing = list_folder(FOLDERS[kind])
@@ -187,23 +319,28 @@ def main(argv=None):
                 failures.append(f"{target.name}: not in {folder_url(FOLDERS[kind])}"
                                 + (f" (similar: {close})" if close else f" ({len(listing)} files listed)"))
             else:
-                todo.append((hit[1], target, kind))
+                todo.append((hit[1], seq, target, kind))
                 print(f"{target.name}: found in Drive as {hit[0]}", flush=True)
     if args.list:
         return folder
-    for file_id, target, kind in todo:
+    # Drive files first (small, may be throttled), then the long bag downloads
+    for source, seq, target, kind in sorted(todo, key=lambda item: item[0] == "bag"):
         try:
-            fetch(file_id, target, kind)
+            if source == "bag":
+                fetch_bag(seq, target, args.bag_url, args.keep_bag)
+            else:
+                fetch(source, target, kind)
         except Exception as exc:
-            failures.append(f"{target.name}: {exc}")
+            failures.append(f"{target.name}: {type(exc).__name__}: {exc}")
     (folder / "download.json").write_text(json.dumps(dict(
-        sequences=args.sequences, kinds=args.kinds, drive_folders={k: folder_url(v) for k, v in FOLDERS.items()},
+        sequences=args.sequences, flow_sequences=args.flow_sequences, kinds=args.kinds, source=args.source,
+        bag_url=args.bag_url, drive_folders={k: folder_url(v) for k, v in FOLDERS.items()},
         files=sorted(p.name for p in folder.iterdir() if p.suffix in (".hdf5", ".npz")),
         time=time.strftime("%Y-%m-%dT%H:%M:%S")), indent=2))
     if failures:
         print("\nNot downloaded:\n  " + "\n  ".join(failures), file=sys.stderr)
-        print(f"Rerun later (Drive quotas reset), or download them in a browser from the folders listed on {PAGE} "
-              f"into {folder} and rerun this command (they are then only checked).", file=sys.stderr)
+        print(f"Rerun the same command to resume. Drive files: rerun later, sign in (~/.cache/gdown/cookies.txt), "
+              f"or download them in a browser from the folders listed on {PAGE} into {folder}.", file=sys.stderr)
         return None
     print(f"Done: {folder}")
     return folder
