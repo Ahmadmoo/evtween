@@ -23,7 +23,8 @@ bash benchmarks/optical_flow/run_phase1.sh            # download, prepare, smoke
 ```
 or step by step:
 ```bash
-# 1. download (5 data hdf5 + ground-truth flow; sizes and free space are printed first) -> /u/marmary/airlab_v2e/evtween/data/mvsec_raw/
+# 1. download from the MVSEC Google Drive folders (5 data hdf5 + ground-truth flow) -> .../evtween/data/mvsec_raw/
+#    needs: pip install "gdown>=5" h5py
 python benchmarks/optical_flow/download_mvsec.py --dest /u/marmary/airlab_v2e/evtween/data
 
 # 2. convert -> /u/marmary/airlab_v2e/evtween/data/mvsec/{train,test}/<sequence>/ (frames, frame_ts, ev_*.npy)

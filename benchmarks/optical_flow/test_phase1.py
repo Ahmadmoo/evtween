@@ -1,13 +1,11 @@
 """Offline tests for the optical-flow Phase 1 scripts (no internet, no h5py, no GPU):
     python -m pytest benchmarks/optical_flow/test_phase1.py -q
 """
-import http.server
 import importlib
 import json
 import os
 from pathlib import Path
 import sys
-import threading
 import types
 
 import numpy as np
@@ -137,49 +135,27 @@ def test_parse_windows():
         pm.parse_windows(["outdoor_day1=5:1"])
 
 
-# ---------------------------------------------------------------- downloader against a local server
+# ---------------------------------------------------------------- downloader with a fake gdown (no internet)
 
-class Handler(http.server.BaseHTTPRequestHandler):
-    files = {}
+def fake_gdown(monkeypatch, folders, blobs, html=()):
+    """folders: Drive folder id -> list of (path inside folder, file id); blobs: file id -> bytes."""
+    calls = []
 
-    def _body(self):
-        return self.files.get(self.path)
+    def download_folder(id=None, skip_download=False, quiet=True, remaining_ok=False, **kw):
+        assert skip_download
+        return [types.SimpleNamespace(id=fid, path=path, local_path=path) for path, fid in folders.get(id, [])]
 
-    def do_HEAD(self):  # noqa: N802
-        data = self._body()
+    def download(id=None, output=None, quiet=False, resume=False, **kw):
+        calls.append(id)
+        data = b"<!DOCTYPE html><html>quota</html>" if id in html else blobs.get(id)
         if data is None:
-            self.send_error(404)
-            return
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
+            return None
+        Path(output).write_bytes(data)
+        return output
 
-    def do_GET(self):  # noqa: N802
-        data = self._body()
-        if data is None:
-            self.send_error(404)
-            return
-        start = 0
-        rng = self.headers.get("Range")
-        if rng and rng.startswith("bytes="):
-            start = int(rng[6:].split("-")[0])
-        body = data[start:]
-        self.send_response(206 if start else 200)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *a):
-        pass
-
-
-@pytest.fixture
-def server():
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{httpd.server_address[1]}"
-    httpd.shutdown()
+    monkeypatch.setitem(sys.modules, "gdown", types.SimpleNamespace(download_folder=download_folder,
+                                                                    download=download))
+    return calls
 
 
 def npz_bytes(path, **arrays):
@@ -187,35 +163,37 @@ def npz_bytes(path, **arrays):
     return Path(path).read_bytes()
 
 
-def test_download_resume_and_flow_fallback(tmp_path, server, monkeypatch):
+def test_download_from_drive(tmp_path, monkeypatch):
     fake_h5py(monkeypatch)
     write_fake(tmp_path / "src_data.hdf5")
     data = (tmp_path / "src_data.hdf5").read_bytes()
     flow = npz_bytes(tmp_path / "flow.npz", timestamps=np.arange(3.0), x_flow_dist=np.zeros((3, 2, 2)),
                      y_flow_dist=np.zeros((3, 2, 2)))
-    # the flow file is only at the second candidate URL
-    Handler.files = {"/indoor_flying/indoor_flying1_data.hdf5": data,
-                     "/indoor_flying/indoor_flying1_gt_flow_dist.npz": flow}
-    dest = tmp_path / "dest"
-    # half a file left from an interrupted run: must be resumed, not restarted
-    (dest / "mvsec_raw").mkdir(parents=True)
-    (dest / "mvsec_raw" / "indoor_flying1_data.hdf5.part").write_bytes(data[:1000])
-    folder = dm.main(["--dest", str(dest), "--sequences", "indoor_flying1", "--base-url", server])
-    assert folder == dest / "mvsec_raw"
+    folders = {dm.FOLDERS["data"]: [("indoor_flying/indoor_flying1_data.hdf5", "D1"),
+                                    ("indoor_flying/indoor_flying1_gt.hdf5", "G1")],
+               dm.FOLDERS["flow"]: [("indoor_flying1_gt_flow_dist.npz", "F1")]}
+    calls = fake_gdown(monkeypatch, folders, {"D1": data, "F1": flow})
+    folder = dm.main(["--dest", str(tmp_path / "dest"), "--sequences", "indoor_flying1"])
+    assert folder == tmp_path / "dest" / "mvsec_raw"
     assert (folder / "indoor_flying1_data.hdf5").read_bytes() == data
     assert (folder / "indoor_flying1_gt_flow_dist.npz").read_bytes() == flow
-    assert "indoor_flying1_data.hdf5" in json.loads((folder / "download.json").read_text())["files"]
+    assert sorted(calls) == ["D1", "F1"] and not list(folder.glob("*.part"))
     # second run: nothing downloaded, files only checked
-    Handler.files = {}
-    assert dm.main(["--dest", str(dest), "--sequences", "indoor_flying1", "--base-url", server]) == folder
+    calls.clear()
+    assert dm.main(["--dest", str(tmp_path / "dest"), "--sequences", "indoor_flying1"]) == folder and not calls
 
 
-def test_download_missing_flow_reports(tmp_path, server, monkeypatch, capsys):
+def test_download_failures_reported(tmp_path, monkeypatch, capsys):
     fake_h5py(monkeypatch)
-    Handler.files = {}
-    assert dm.main(["--dest", str(tmp_path), "--sequences", "outdoor_day1", "--kinds", "flow",
-                    "--base-url", server]) is None
-    assert "by hand" in capsys.readouterr().err
+    folders = {dm.FOLDERS["data"]: [("outdoor_day1_data.hdf5", "D1"), ("outdoor_day2_data_v2.hdf5", "X")],
+               dm.FOLDERS["flow"]: [("outdoor_day1_gt_flow_dist.npz", "F1")]}
+    fake_gdown(monkeypatch, folders, {}, html={"D1"})
+    assert dm.main(["--dest", str(tmp_path), "--sequences", "outdoor_day1", "outdoor_day2"]) is None
+    err = capsys.readouterr().err
+    assert "web page instead of the file" in err          # quota page is not kept as the file
+    assert "similar: ['outdoor_day2_data_v2.hdf5']" in err  # name mismatch is shown
+    assert "did not return the file" in err               # flow: nothing returned
+    assert not list((tmp_path / "mvsec_raw").glob("*.part"))
 
 
 def test_bad_flow_file_rejected(tmp_path):
@@ -223,11 +201,6 @@ def test_bad_flow_file_rejected(tmp_path):
     np.savez(bad, timestamps=np.arange(2.0))
     with pytest.raises(ValueError):
         dm.check_file(bad, "flow")
-
-
-def test_scene_names():
-    assert dm.scene("outdoor_day2") == "outdoor_day" and dm.scene("indoor_flying3") == "indoor_flying"
-    assert dm.candidates("outdoor_day1", "data", "B") == ["B/outdoor_day/outdoor_day1_data.hdf5"]
 
 
 # ---------------------------------------------------------------- generator: new Evtween versions, sensor rows
