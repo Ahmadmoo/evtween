@@ -42,7 +42,7 @@ PROJECT = HERE.parents[1]
 LAB = PROJECT.parent
 TRAIN = ("outdoor_day2",)
 TEST = ("outdoor_day1", "indoor_flying1", "indoor_flying2", "indoor_flying3")
-CHUNK = 10_000_000  # events per block
+CHUNK = 20_000_000  # events per block (640 MB read at once)
 FRAME_BLOCK = 256
 
 
@@ -87,9 +87,24 @@ def parse_windows(items):
     return out
 
 
-def write_events(ev, a, b, origin, folder):
+def bisect_time(ev, value, side="left"):
+    """Binary search on the time column of a time-ordered (N, 4) event table, reading ~30 single rows
+    instead of the whole column (reading one column of an hdf5 table touches the entire file)."""
+    lo, hi = 0, ev.shape[0]
+    while lo < hi:
+        mid = (lo + hi) // 2
+        t = float(ev[mid, 2])
+        if t < value or (side == "right" and t == value):
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+def write_events(ev, a, b, origin, folder, label="", report_every=60.0):
     """Rows [a, b) of the (N, 4) [x, y, t, p] event table -> ev_*.npy, time relative to origin, sorted."""
     n = b - a
+    start = last_report = time.monotonic()
     arrays = {k: np.lib.format.open_memmap(folder / f"ev_{k}.npy", mode="w+", dtype=d, shape=(n,))
               for k, d in (("t", np.float64), ("x", np.int16), ("y", np.int16), ("p", np.int8))}
     ordered, last = True, -np.inf
@@ -103,6 +118,12 @@ def write_events(ev, a, b, origin, folder):
         arrays["x"][s:s + len(t)] = block[:, 0]
         arrays["y"][s:s + len(t)] = block[:, 1]
         arrays["p"][s:s + len(t)] = np.where(block[:, 3] > 0, 1, -1)
+        now = time.monotonic()
+        if label and now - last_report >= report_every:
+            done = s + len(t)
+            print(f"  {label}: {done:,} / {n:,} events ({100 * done / max(n, 1):.0f}%), "
+                  f"{done / (now - start) / 1e6:.1f} M/s", flush=True)
+            last_report = now
     if not ordered:  # MVSEC is time-ordered; keep the guarantee of the ev_*.npy layout anyway
         order = np.argsort(np.asarray(arrays["t"]), kind="stable")
         for arr in arrays.values():
@@ -158,21 +179,23 @@ def prepare_sequence(seq, split, args, pool, window):
             futures.append(pool.submit(save_frames, (block, out_index, str(tmp / "frames"))))
             out_index += len(idx)
         np.save(tmp / "frame_ts.npy", ts_all[keep] - origin)
-        # events: find [first frame, last frame] on the time column, then copy in blocks
-        t_col = np.asarray(ev[:, 2], dtype=np.float64)
-        sorted_t = bool(np.all(np.diff(t_col) >= 0))
+        # events: binary search for [first frame, last frame] (MVSEC events are time-ordered), then one
+        # sequential pass in large blocks; the pass verifies the order
         t_first, t_last = ts_all[keep[0]], ts_all[keep[-1]]
-        if sorted_t:
-            a = int(np.searchsorted(t_col, t_first, side="left"))
-            b = int(np.searchsorted(t_col, t_last, side="right"))
-            n, ordered = write_events(ev, a, b, origin, tmp)
-        else:  # unsorted file: select by mask (fits in memory for MVSEC)
+        a, b = bisect_time(ev, t_first, "left"), bisect_time(ev, t_last, "right")
+        print(f"{split}/{seq}: copying {b - a:,} events", flush=True)
+        n, ordered = write_events(ev, a, b, origin, tmp, f"{split}/{seq}")
+        sorted_t = ordered
+        if not ordered:  # not time-ordered after all: the binary search was not valid; select by mask instead
+            print(f"{split}/{seq}: events are not time-ordered; selecting by time mask (slower)", flush=True)
+            t_col = np.asarray(ev[:, 2], dtype=np.float64)
             sel = np.flatnonzero((t_col >= t_first) & (t_col <= t_last))
             table = np.asarray(ev[int(sel[0]):int(sel[-1]) + 1])[sel - sel[0]] if sel.size else np.zeros((0, 4))
-            n, ordered = write_events(table, 0, len(table), origin, tmp)
+            n, _ = write_events(table, 0, len(table), origin, tmp, f"{split}/{seq}")
         shape = tuple(int(v) for v in images.shape[1:])
         for fut in futures:
             fut.result()
+        print(f"{split}/{seq}: {len(keep)} frames written", flush=True)
     dt = np.diff(ts_all[keep])
     flow = Path(args.src).expanduser() / "mvsec_raw" / f"{seq}_gt_flow_dist.npz"
     info = dict(settings=stamp, split=split, sequence=seq, t0_absolute=origin,
