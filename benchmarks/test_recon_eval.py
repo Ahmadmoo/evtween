@@ -205,6 +205,39 @@ def test_summary_psnr_is_mean_of_frame_psnr(tmp_path):
     assert summary.loc["v2e", "gt_psnr_rank"] == 1          # higher is better
     assert summary["agreement_psnr_mean"].isna().all()       # no agreement MSE stored, no PSNR invented
     assert "gt_psnr" in pd.read_csv(run / "per_frame.csv") and "gt_psnr" in pd.read_csv(run / "per_sequence.csv")
+    # vs GT / vs real tables: every frame counts equally (v2e: frames of 20, 30 and 10 dB -> 20)
+    vs_gt = pd.read_csv(run / "summary_vs_gt.csv").set_index("method")
+    assert list(vs_gt.columns) == ["network", "frames", "psnr", "ssim", "mse", "lpips"]
+    assert vs_gt.loc["v2e", "psnr"] == pytest.approx(20.0) and vs_gt.loc["v2e", "frames"] == 3
+    assert vs_gt.loc["v2e", "mse"] == pytest.approx((0.01 + 0.001 + 0.1) / 3)
+    assert pd.read_csv(run / "summary_vs_real.csv").empty     # no agreement scores in this run
+
+
+def test_vs_real_table_and_print(tmp_path, capsys):
+    import csv
+    import pandas as pd
+    run = tmp_path / "run"
+    (run / "per_frame").mkdir(parents=True)
+    rows = []
+    for method in (r.REAL, "v2e", "evtween_v8.2_student"):
+        for k in (10, 11):
+            row = {c: "" for c in r.FRAME_COLUMNS}
+            row.update(dataset="X", split="test", sequence="s0", network="e2vid", method=method, frame=k, t_s=k / 20,
+                       gt_mse=0.02, gt_ssim=0.5, gt_lpips=0.3)
+            if method != r.REAL:
+                row.update(agreement_mse=0.01 if method == "v2e" else 0.001, agreement_ssim=0.8, agreement_lpips=0.1)
+            rows.append(row)
+    with open(run / "per_frame" / "s0.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=r.FRAME_COLUMNS)
+        w.writeheader()
+        w.writerows(rows)
+    r.main(["X", "--summarize-only", str(run)])
+    vs_real = pd.read_csv(run / "summary_vs_real.csv")
+    assert list(vs_real["method"]) == ["v2e", "evtween_v8.2_student"]      # no real row, METHODS order
+    assert list(vs_real["psnr"]) == pytest.approx([20.0, 30.0]) and list(vs_real["frames"]) == [2, 2]
+    assert list(pd.read_csv(run / "summary_vs_gt.csv")["method"]) == [r.REAL, "v2e", "evtween_v8.2_student"]
+    out = capsys.readouterr().out
+    assert "vs GT" in out and "vs real" in out and "PSNR ↑" in out and "..." not in out
 
 
 def _frames_df(psnr_by_frame, methods=("v2e", "iebcs"), networks=("e2vid", "firenet")):

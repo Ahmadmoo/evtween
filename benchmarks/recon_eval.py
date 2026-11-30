@@ -47,6 +47,8 @@ Saved frames (--save)
       config.json, per_frame/<sequence>.csv, sanity/<sequence>.csv          (written while running)
       selection/<sequence>.csv, contact_sheets/<sequence>/                  (--save hybrid)
       per_frame.csv, per_sequence.csv, summary.csv, sanity.csv, wilcoxon.csv, selection.csv
+      summary_vs_gt.csv, summary_vs_real.csv: PSNR, SSIM, MSE, LPIPS averaged over all scored frames of the
+          split (every frame counts equally; summary.csv averages per sequence first), printed at the end
 
 Example (one A100, 32 CPUs; two workers share the GPU so loading overlaps with compute):
   python benchmarks/recon_eval.py EDS --devices cuda:0 cuda:0
@@ -1080,6 +1082,7 @@ def run_add(args):
           + (f"; not in the run, skipped: {skipped}" if skipped else ""), flush=True)
     errors = _run_workers(args, todo, new, run_dir)
     summarize(run_dir)
+    print_averages(run_dir)
     print(f"Summary tables: {run_dir / 'summary.csv'} (now with {', '.join(new)})", flush=True)
     if errors:
         raise RuntimeError("Some sequences failed (rerun the same command to resume):\n" + "\n".join(errors))
@@ -1156,7 +1159,9 @@ def run(args):
                 for fut in futures:
                     errors += fut.result()[1]
     summarize(run_dir)
-    print(f"Summary tables: {run_dir / 'summary.csv'}, sanity.csv, wilcoxon.csv", flush=True)
+    print_averages(run_dir)
+    print(f"Summary tables: {run_dir / 'summary.csv'}, summary_vs_gt.csv, summary_vs_real.csv, sanity.csv, "
+          "wilcoxon.csv", flush=True)
     if args.save == "hybrid":
         files = sorted((run_dir / "selection").glob("*.csv"))
         if files:
@@ -1199,11 +1204,50 @@ def summarize(run_dir):
         summary[f"{c}_rank"] = (summary.groupby("network")[f"{c}_mean"]
                                 .rank(ascending=not HIGHER_IS_BETTER[metric], method="min"))
     summary.to_csv(run_dir / "summary.csv", index=False)
+    for kind, table in frame_averages(frames).items():
+        table.to_csv(run_dir / AVERAGE_FILES[kind], index=False)
     sanity_files = sorted((run_dir / "sanity").glob("*.csv"))
     if sanity_files:
         pd.concat([pd.read_csv(f) for f in sanity_files], ignore_index=True).to_csv(run_dir / "sanity.csv", index=False)
     wilcoxon(per_seq, summary).to_csv(run_dir / "wilcoxon.csv", index=False)
     return summary
+
+
+AVERAGE_FILES = {"gt": "summary_vs_gt.csv", "agreement": "summary_vs_real.csv"}
+AVERAGE_TITLES = {"gt": "vs GT: reconstruction vs the camera frame (real = reference level)",
+                  "agreement": "vs real: reconstruction from each method's events vs from the real events"}
+
+
+def frame_averages(frames):
+    """{'gt': table, 'agreement': table}: per network and method, PSNR, SSIM, MSE and LPIPS averaged over all
+    scored frames of the split, every frame counting equally; frames = how many frames have that score."""
+    order = {m: i for i, m in enumerate((REAL, *METHODS))}
+    out = {}
+    for kind in ("gt", "agreement"):
+        cols = [c for c in (f"{kind}_psnr", f"{kind}_ssim", f"{kind}_mse", f"{kind}_lpips") if c in frames]
+        d = frames[frames[f"{kind}_mse"].notna()] if f"{kind}_mse" in frames else frames.iloc[:0]
+        g = d.groupby(["network", "method"], sort=False)
+        table = g[cols].mean()
+        table.insert(0, "frames", g.size())
+        table.columns = ["frames", *(c.split("_", 1)[1] for c in cols)]
+        table = table.reset_index()
+        table["_o"] = table["method"].map(order)
+        out[kind] = (table.sort_values(["network", "_o"], kind="stable").drop(columns="_o").reset_index(drop=True))
+    return out
+
+
+def print_averages(run_dir):
+    """Prints summary_vs_gt.csv and summary_vs_real.csv of a run."""
+    import pandas as pd
+    run_dir = Path(run_dir)
+    arrows = dict(psnr="PSNR ↑", ssim="SSIM ↑", mse="MSE ↓", lpips="LPIPS ↓")
+    for kind in ("gt", "agreement"):
+        f = run_dir / AVERAGE_FILES[kind]
+        if not f.is_file():
+            continue
+        t = pd.read_csv(f).rename(columns=arrows).set_index(["network", "method"])
+        print(f"\n{AVERAGE_TITLES[kind]}\nmean over all scored frames (every frame counts equally); {f}")
+        print(t.to_string(float_format=lambda v: f"{v:.4f}") if not t.empty else "(no scores)")
 
 
 def wilcoxon(per_seq, summary):
@@ -1328,7 +1372,9 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     if args.summarize_only:
-        print(summarize(args.summarize_only))
+        if summarize(args.summarize_only) is None:
+            print(f"No per-frame scores in {args.summarize_only}")
+        print_averages(args.summarize_only)
         return Path(args.summarize_only)
     if not args.io_workers:
         args.io_workers = max(2, (os.cpu_count() or 4) // len(args.devices))
