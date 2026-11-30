@@ -180,6 +180,33 @@ def test_summarize_and_wilcoxon(tmp_path):
         assert (run / name).is_file()
 
 
+def test_summary_psnr_is_mean_of_frame_psnr(tmp_path):
+    import csv
+    import pandas as pd
+    run = tmp_path / "run"
+    (run / "per_frame").mkdir(parents=True)
+    gt = {"s0": {"v2e": (0.01, 0.001), "iebcs": (0.02, 0.02)}, "s1": {"v2e": (0.1,), "iebcs": (0.05,)}}
+    for seq, by_method in gt.items():
+        rows = []
+        for method, mses in by_method.items():
+            for k, mse in enumerate(mses, 10):
+                row = {c: "" for c in r.FRAME_COLUMNS}
+                row.update(dataset="X", split="test", sequence=seq, network="e2vid", method=method, frame=k,
+                           t_s=k * 0.05, gt_mse=mse, gt_ssim=0.5, gt_lpips=0.3)
+                rows.append(row)
+        with open(run / "per_frame" / f"{seq}.csv", "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=r.FRAME_COLUMNS)
+            w.writeheader()
+            w.writerows(rows)
+    summary = r.summarize(run).set_index("method")
+    # v2e: s0 frames 20 and 30 dB -> 25, s1 10 dB; sequences weigh equally -> 17.5 (not the PSNR of the mean MSE)
+    assert summary.loc["v2e", "gt_psnr_mean"] == pytest.approx(17.5)
+    assert summary.loc["iebcs", "gt_psnr_mean"] == pytest.approx((r.psnr_from_mse(0.02) + r.psnr_from_mse(0.05)) / 2)
+    assert summary.loc["v2e", "gt_psnr_rank"] == 1          # higher is better
+    assert summary["agreement_psnr_mean"].isna().all()       # no agreement MSE stored, no PSNR invented
+    assert "gt_psnr" in pd.read_csv(run / "per_frame.csv") and "gt_psnr" in pd.read_csv(run / "per_sequence.csv")
+
+
 def _frames_df(psnr_by_frame, methods=("v2e", "iebcs"), networks=("e2vid", "firenet")):
     import pandas as pd
     rows = []

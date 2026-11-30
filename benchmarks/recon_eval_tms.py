@@ -21,6 +21,7 @@ Metrics (windows ending at or after --warmup-s seconds)
                             same window and network. Main result; needs no ground-truth frame.
   gt_mse/ssim/lpips         only for windows whose end lies within --gt-tol-ms of a ground-truth frame
                             (EVREAL uses 1 ms); the matched frame and the offset are recorded.
+  agreement_psnr, gt_psnr   PSNR in dB from each window's MSE, added when summarising (as recon_eval.py).
 
 Saved windows (--save)
   hybrid (default): 40 windows per sequence and configuration, the same indices for every method and both
@@ -684,9 +685,9 @@ def summarize_config(cfg_dir):
     frames = [f for f in frames if not f.empty]
     if not frames:
         return None
-    windows = pd.concat(frames, ignore_index=True)
+    windows = r.add_psnr(pd.concat(frames, ignore_index=True))
     windows.to_csv(cfg_dir / "per_window.csv", index=False)
-    value_cols = [c for c in VALUE_COLUMNS if c in windows.columns]
+    value_cols = [c for c in (*VALUE_COLUMNS, "agreement_psnr", "gt_psnr") if c in windows.columns]
     per_seq = (windows.groupby(["dataset", "split", "config", "bin_ms", "bin_time", "network", "method", "sequence"],
                                sort=False)[value_cols].mean().reset_index())
     per_seq.to_csv(cfg_dir / "per_sequence.csv", index=False)
@@ -737,7 +738,7 @@ def summarize(run_dir):
     if selections:
         pd.concat(selections, ignore_index=True).to_csv(run_dir / "selection.csv", index=False)
     # how each method holds up as bins get shorter: one row per (network, bin_time, method), one column per bin_ms
-    cols = [c for c in ("agreement_lpips_mean", "agreement_ssim_mean", "agreement_mse_mean")
+    cols = [c for c in ("agreement_lpips_mean", "agreement_ssim_mean", "agreement_mse_mean", "agreement_psnr_mean")
             if c in summary and summary[c].notna().any()]
     parts = []
     for c in cols:

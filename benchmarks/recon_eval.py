@@ -21,7 +21,9 @@ Metrics (frames k >= --warmup, images in [0, 1])
                             events, same frame and network. Main result; GT frames play no role.
   gt_mse/ssim/lpips         reconstruction vs the ground-truth frame. Secondary: the simulators were
                             given these frames. The 'real' row is the reference level.
-  MSE lower is better, SSIM (as skimage: Gaussian 11x11, sigma 1.5) higher, LPIPS (AlexNet) lower.
+  agreement_psnr, gt_psnr   PSNR in dB from each frame's MSE (images in [0, 1]), added when summarising, so the
+                            summaries average per-frame PSNR like the other metrics (not the PSNR of the mean MSE).
+  MSE lower is better, PSNR higher, SSIM (as skimage: Gaussian 11x11, sigma 1.5) higher, LPIPS (AlexNet) lower.
 
 Automatic setup (first run; --no-auto-setup turns it off)
   * Clones EVREAL (github.com/ercanburak/EVREAL) at a pinned commit into $EVREAL_ROOT or
@@ -89,8 +91,9 @@ EVTWEEN = tuple(v2.old.EVTWEEN)
 REAL = "real"
 NETWORKS = ("e2vid", "firenet")
 EXCLUDED = {"v2v": "stores one summed voxel per frame interval; no event timing inside the interval"}
-METRICS = ("mse", "ssim", "lpips")
-HIGHER_IS_BETTER = {"mse": False, "ssim": True, "lpips": False}
+METRICS = ("mse", "ssim", "lpips")                    # computed for every frame
+HIGHER_IS_BETTER = {"mse": False, "ssim": True, "lpips": False, "psnr": True}
+REPORTED_METRICS = (*METRICS, "psnr")                  # psnr: from each frame's MSE when summarising (add_psnr)
 FRAME_COLUMNS = ("dataset", "split", "sequence", "network", "method", "frame", "t_s",
                  *(f"{kind}_{m}" for kind in ("agreement", "gt") for m in METRICS))
 SANITY_COLUMNS = ("dataset", "split", "sequence", "method", "status", "events", "duration_s", "rate_hz",
@@ -748,6 +751,15 @@ def psnr_from_mse(mse):
     return 10 * np.log10(1.0 / np.maximum(np.asarray(mse, np.float64), 1e-10))
 
 
+def add_psnr(df):
+    """Adds agreement_psnr / gt_psnr, the PSNR of each frame (or window) from its stored MSE, so summaries
+    average per-frame PSNR like the other metrics. Missing MSE gives missing PSNR."""
+    for kind in ("agreement", "gt"):
+        if f"{kind}_mse" in df:
+            df[f"{kind}_psnr"] = psnr_from_mse(df[f"{kind}_mse"].astype(float))
+    return df
+
+
 def selection_counts(args):
     return dict(high_psnr=args.select_high_psnr, low_psnr=args.select_low_psnr,
                 high_motion=args.select_motion, temporal=args.select_temporal)
@@ -1164,7 +1176,7 @@ def summarize(run_dir):
     files = sorted((run_dir / "per_frame").glob("*.csv"))
     if not files:
         return None
-    frames = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
+    frames = add_psnr(pd.concat([pd.read_csv(f) for f in files], ignore_index=True))
     frames.to_csv(run_dir / "per_frame.csv", index=False)
     value_cols = [c for c in frames.columns if c.startswith(("agreement_", "gt_"))]
     per_seq = (frames.groupby(["dataset", "split", "network", "method", "sequence"], sort=False)[value_cols]
@@ -1200,7 +1212,7 @@ def wilcoxon(per_seq, summary):
     rows = []
     for net, s in summary.groupby("network"):
         for kind in ("agreement", "gt"):
-            for metric in METRICS:
+            for metric in REPORTED_METRICS:
                 col = f"{kind}_{metric}"
                 if f"{col}_mean" not in s or s[f"{col}_mean"].isna().all():
                     continue

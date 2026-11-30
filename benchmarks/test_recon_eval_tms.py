@@ -107,6 +107,8 @@ def test_summarize_across_bin_lengths(tmp_path):
     row = comp[comp.method == "evtween_v7_student"].iloc[0]
     assert row["agreement_lpips@2ms"] < row["agreement_lpips@10ms"]
     assert r.REAL not in set(comp.method)
+    assert row["agreement_psnr@2ms"] > row["agreement_psnr@10ms"]       # lower MSE, higher PSNR
+    assert s2["gt_psnr_mean"] == pytest.approx(20.0)                     # gt_mse 0.01 -> 20 dB
     for name in ("summary_all.csv", "wilcoxon_all.csv", "bin2ms_ms/summary.csv", "bin10ms_ms/per_sequence.csv"):
         assert (tmp_path / name).is_file()
 
