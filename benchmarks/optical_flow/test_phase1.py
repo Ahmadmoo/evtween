@@ -94,6 +94,12 @@ def write_fake(path, n_frames=12, rate=40.0, events=5000, seed=0, duplicate=3, s
     return images, ts, ev
 
 
+def prep(*a, **k):
+    """prepare_sequence for an unsegmented sequence: its single (folder, info, skipped)."""
+    (result,) = pm.prepare_sequence(*a, **k)
+    return result
+
+
 def args_for(src, out, **kw):
     ns = types.SimpleNamespace(src=str(src), out=str(out), camera="left", force=False)
     ns.__dict__.update(kw)
@@ -117,7 +123,7 @@ def test_prepare_layout_times_events(tmp_path, monkeypatch):
     raw.mkdir(parents=True)
     images, ts, ev = write_fake(raw / "indoor_flying1_data.hdf5")
     out = tmp_path / "data" / "mvsec"
-    target, info, skipped = pm.prepare_sequence("indoor_flying1", "test", args_for(tmp_path / "data", out),
+    target, info, skipped = prep("indoor_flying1", "test", args_for(tmp_path / "data", out),
                                                 InlinePool(), None)
     assert not skipped and target == out / "test" / "indoor_flying1"
     frame_ts = np.load(target / "frame_ts.npy")
@@ -142,7 +148,7 @@ def test_prepare_layout_times_events(tmp_path, monkeypatch):
     files, ts2, times, meta, size = v2.sequence_info(target)
     assert size == (34, 26) and len(files) == len(keep)
     # rerun: skipped
-    _, _, skipped = pm.prepare_sequence("indoor_flying1", "test", args_for(tmp_path / "data", out), InlinePool(), None)
+    _, _, skipped = prep("indoor_flying1", "test", args_for(tmp_path / "data", out), InlinePool(), None)
     assert skipped
 
 
@@ -153,14 +159,14 @@ def test_prepare_redoes_incomplete_and_locks(tmp_path, monkeypatch):
     write_fake(raw / "indoor_flying3_data.hdf5", n_frames=20)
     out = tmp_path / "data" / "mvsec"
     args = args_for(tmp_path / "data", out)
-    target, info, _ = pm.prepare_sequence("indoor_flying3", "test", args, InlinePool(), None)
+    target, info, _ = prep("indoor_flying3", "test", args, InlinePool(), None)
     assert pm.problems(target, info) == []
     # what the collision left behind: frames and an event file missing, prepare.json present
     for png in sorted((target / "frames").glob("*.png"))[:5]:
         png.unlink()
     (target / "ev_x.npy").unlink()
     assert len(pm.problems(target, info)) == 2
-    target, info, skipped = pm.prepare_sequence("indoor_flying3", "test", args, InlinePool(), None)
+    target, info, skipped = prep("indoor_flying3", "test", args, InlinePool(), None)
     assert not skipped and pm.problems(target, info) == []
     # a second run while the first holds the sequence's lock: skipped, nothing touched
     lock = pm.SequenceLock(out, "test", "indoor_flying3")
@@ -181,7 +187,7 @@ def test_prepare_window_and_unsorted(tmp_path, monkeypatch):
     raw.mkdir()
     _, ts, ev = write_fake(raw / "outdoor_day1_data.hdf5", n_frames=40, shuffle=True, duplicate=1)
     out = tmp_path / "prepared"
-    target, info, _ = pm.prepare_sequence("outdoor_day1", "test", args_for(tmp_path, out), InlinePool(),
+    target, info, _ = prep("outdoor_day1", "test", args_for(tmp_path, out), InlinePool(),
                                           (0.2, 0.5))
     frame_ts = np.load(target / "frame_ts.npy")
     rel = ts - ts[0]
@@ -192,6 +198,42 @@ def test_prepare_window_and_unsorted(tmp_path, monkeypatch):
     expect = np.sort(ev[(ev[:, 2] >= origin) & (ev[:, 2] <= ts[kept[-1]]), 2]) - origin
     assert np.allclose(t, expect) and np.all(np.diff(t) >= 0)
     assert info["settings"]["window_s"] == [0.2, 0.5]
+
+
+def test_segments_partition_frames_and_events(tmp_path, monkeypatch):
+    fake_h5py(monkeypatch)
+    raw = tmp_path / "data" / "mvsec_raw"
+    raw.mkdir(parents=True)
+    _, ts, ev = write_fake(raw / "outdoor_day2_data.hdf5", n_frames=230, rate=40.0, events=40000, duplicate=50)
+    out = tmp_path / "data" / "mvsec"
+    args = args_for(tmp_path / "data", out)
+    whole = prep("outdoor_day2", "train", args, InlinePool(), None)[0]  # unsegmented first
+    results = pm.prepare_sequence("outdoor_day2", "train", args, InlinePool(), None, 1.0)
+    assert not whole.exists()  # the whole-sequence folder of the other setting is removed
+    names = [r[0].name for r in results]
+    assert names == [f"outdoor_day2_s{k:02d}" for k in range(len(names))] and len(names) == 6  # 5.7 s: last part 0.7 s >= half a segment
+    keep = [i for i in range(230) if i != 50]
+    # neighbouring parts share their boundary frame; together they cover every kept frame once
+    frames, events, prev_last = [], [], None
+    for folder, info, skipped in results:
+        assert not skipped and pm.problems(folder, info) == []
+        f_ts = np.load(folder / "frame_ts.npy") + info["t0_absolute"]
+        if prev_last is not None:
+            assert f_ts[0] == prev_last
+            f_ts = f_ts[1:]
+        prev_last = f_ts[-1]
+        frames.append(f_ts)
+        events.append(np.load(folder / "ev_t.npy") + info["t0_absolute"])
+        assert info["settings"]["segment"]["parent"] == "outdoor_day2"
+    assert np.array_equal(np.concatenate(frames), ts[keep])
+    all_t = np.concatenate(events)
+    inside = np.sort(ev[(ev[:, 2] >= ts[keep[0]]) & (ev[:, 2] <= ts[keep[-1]]), 2])
+    assert len(all_t) == len(inside) and np.allclose(all_t, inside) and np.all(np.diff(all_t) >= 0)
+    # rerun: all parts skipped; turning segmentation off again removes the parts
+    again = pm.prepare_sequence("outdoor_day2", "train", args, InlinePool(), None, 1.0)
+    assert all(skipped for *_, skipped in again)
+    prep("outdoor_day2", "train", args, InlinePool(), None)
+    assert sorted(p.name for p in (out / "train").iterdir()) == ["outdoor_day2"]
 
 
 def test_parse_windows():
@@ -553,7 +595,7 @@ def test_check_flow_events(tmp_path, monkeypatch):
     raw.mkdir(parents=True)
     write_fake(raw / "indoor_flying1_data.hdf5", n_frames=20, events=20000)
     out = tmp_path / "data" / "mvsec"
-    seq, _, _ = pm.prepare_sequence("indoor_flying1", "test", args_for(tmp_path / "data", out), InlinePool(), None)
+    seq, _, _ = prep("indoor_flying1", "test", args_for(tmp_path / "data", out), InlinePool(), None)
     import generate_event_streams_v2 as v2
     _, _, times, meta, _ = v2.sequence_info(seq)
     t = np.load(seq / "ev_t.npy")

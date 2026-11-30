@@ -10,6 +10,7 @@
 #   METHODS           simulators to run [v2e evis_core dvs_voltmeter fracevent evtween_v8.2_student]
 #   EVTWEEN_ROW       learned Evtween sensor row used for MVSEC (the checkpoint has no MVSEC row) [eds]
 #   GPU_JOBS          concurrent GPU processes [4]
+#   JOBS              concurrent CPU tasks (v2e, dvs_voltmeter, evis_core) [CPUs - GPU_JOBS]; lower it if memory runs out
 #   SPLITS            splits to generate, test first (small) then train (outdoor_day2, long) ["test train"]
 #   SMOKE_SEQ         sequence used by the smoke test (2 s from 10 s on) [indoor_flying1]
 # Generated events go to <repo>/data_test_evt/mvsec/<split>/<method>/<sequence>/events.npz.
@@ -20,6 +21,7 @@ export EVTWEEN_DATA="${EVTWEEN_DATA:-/u/marmary/airlab_v2e/evtween/data}"
 METHODS="${METHODS:-v2e evis_core dvs_voltmeter fracevent evtween_v8.2_student}"
 EVTWEEN_ROW="${EVTWEEN_ROW:-eds}"
 GPU_JOBS="${GPU_JOBS:-4}"
+JOBS="${JOBS:-}"
 SPLITS="${SPLITS:-test train}"
 SMOKE_SEQ="${SMOKE_SEQ:-indoor_flying1}"
 STEP="${1:-all}"
@@ -55,7 +57,8 @@ if step generate; then
   for split in $SPLITS; do
     echo "== 3. generate events: mvsec/$split"
     # shellcheck disable=SC2086
-    python "$GEN" mvsec "$split" --methods $METHODS --gpu-jobs "$GPU_JOBS" --evtween-sensor "mvsec=$EVTWEEN_ROW"
+    python "$GEN" mvsec "$split" --methods $METHODS --gpu-jobs "$GPU_JOBS" ${JOBS:+--jobs "$JOBS"} \
+        --evtween-sensor "mvsec=$EVTWEEN_ROW"
   done
 fi
 

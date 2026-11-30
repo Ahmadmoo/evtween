@@ -10,6 +10,7 @@ no-training checks run on events generated from the test sequences.
 |---|---|
 | Data | MVSEC left DAVIS346 camera, 346x260, APS frames at their own times (no crop, resize or interpolation) |
 | Train / test | `outdoor_day2` / `outdoor_day1`, `indoor_flying1`, `indoor_flying2`, `indoor_flying3` (as FracEvent) |
+| `outdoor_day2` parts | prepared as 22 parts of ~30 s (`outdoor_day2_s00`..`_s21`, boundary frame shared, every real event in one part): v2e makes ~10x the real events, billions on the whole sequence, more than 128 GB of memory; parts also run in parallel |
 | Simulators | v2e, evis_core, dvs_voltmeter, fracevent (its `configs/davis346.yaml`), evtween_v8.2_student; any other with `--methods` |
 | Baseline settings | public / default settings of each simulator, as in FracEvent |
 | Evtween sensor | the checkpoint has no MVSEC row; `EVTWEEN_ROW` (default `eds`) picks one of its learned rows; stated in the paper |

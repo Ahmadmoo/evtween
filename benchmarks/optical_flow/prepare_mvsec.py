@@ -18,8 +18,14 @@ events only around an evaluation interval; by default whole sequences are prepar
 Ground-truth flow is not copied (several GB per sequence): prepare.json records its file and the time origin;
 flow timestamps minus t0_absolute are on the frame_ts clock.
 
+Long sequences are cut into parts (--segment; default outdoor_day2 in ~30 s parts: outdoor_day2_s00, _s01, ...).
+Neighbouring parts share their boundary frame, so every frame interval and every real event belongs to exactly
+one part; each part is a sequence of its own for the generator. One simulator run per part keeps memory bounded
+(v2e makes ~10x the real events: billions on the whole outdoor_day2) and lets parts run in parallel. Each part
+starts its simulators fresh at its first frame (21 restarts over 28,583 frames, identical for every method).
+
 Resumable: each sequence is written to a temporary folder and renamed when complete; sequences already
-prepared with the same settings are skipped.
+prepared with the same settings are skipped. Prepared folders from another --segment setting are removed.
 
 Example:
   python benchmarks/optical_flow/prepare_mvsec.py --src /u/marmary/airlab_v2e/evtween/data
@@ -45,6 +51,9 @@ TRAIN = ("outdoor_day2",)
 TEST = ("outdoor_day1", "indoor_flying1", "indoor_flying2", "indoor_flying3")
 CHUNK = 20_000_000  # events per block (640 MB read at once)
 FRAME_BLOCK = 256
+# outdoor_day2 (653 s, 466M real events) is prepared as 30-s parts: a simulator that makes ~10x the real
+# events (v2e) otherwise needs more memory than the machine has for one sequence, and parts run in parallel
+SEGMENTS = ("outdoor_day2=30",)
 
 
 def default_root():
@@ -173,21 +182,55 @@ class SequenceLock:
         self.stream.close()
 
 
-def settings(args, seq, window):
+def settings(args, seq, window, segment=None):
     return dict(camera=args.camera, window_s=list(window) if window else None,
                 frames="APS image_raw, native 346x260, gray replicated to RGB, no crop/resize/interpolation",
                 events="davis/<camera>/events [x, y, t, p] between first and last kept frame",
                 time_origin="first kept frame", source=str(Path(args.src).expanduser() / "mvsec_raw" /
-                                                           f"{seq}_data.hdf5"))
+                                                           f"{seq}_data.hdf5"),
+                segment=segment)
 
 
-def prepare_sequence(seq, split, args, pool, window):
-    src = Path(args.src).expanduser() / "mvsec_raw" / f"{seq}_data.hdf5"
-    if not src.is_file():
-        raise FileNotFoundError(f"{src} (run download_mvsec.py first)")
-    root = Path(args.out).expanduser() if args.out else default_root()
-    target = root / split / seq
-    stamp = settings(args, seq, window)
+def parse_segments(items):
+    out = {}
+    for item in items or []:
+        seq, sep, length = item.partition("=")
+        if not sep or float(length) <= 0:
+            raise ValueError(f"--segment expects SEQ=SECONDS, got {item!r}")
+        out[seq] = float(length)
+    return out
+
+
+def split_parts(seq, ts, keep, length):
+    """Cut kept frames into parts of about `length` seconds: [(name, frame indices, is_last)].
+
+    Neighbouring parts share their boundary frame, so every frame interval belongs to exactly one part
+    (events in [first, last) of a part, the last part also includes its last frame time). A last part
+    shorter than half a segment is merged into the one before.
+    """
+    if not length:
+        return [(seq, keep, True)]
+    rel = ts[keep] - ts[keep[0]]
+    starts = [int(np.searchsorted(rel, k * length)) for k in range(int(rel[-1] // length) + 1)]
+    starts = [i for i in dict.fromkeys(starts) if i < len(keep) - 1]
+    if len(starts) > 1 and rel[-1] - rel[starts[-1]] < length / 2:
+        starts.pop()
+    bounds = starts + [len(keep) - 1]
+    return [(f"{seq}_s{k:02d}", keep[bounds[k]:bounds[k + 1] + 1], k == len(starts) - 1)
+            for k in range(len(starts))]
+
+
+def stale_folders(root, split, seq, names):
+    """Prepared folders of `seq` from another segmentation (whole sequence vs parts)."""
+    folder = root / split
+    if not folder.is_dir():
+        return []
+    candidates = [folder / seq] + sorted(folder.glob(f"{seq}_s[0-9][0-9]"))
+    return [c for c in candidates if c.is_dir() and c.name not in names]
+
+
+def write_part(name, split, idx, last, cam, ts_all, args, pool, stamp, root, extra):
+    target = root / split / name
     meta_path = target / "prepare.json"
     if meta_path.is_file() and not args.force:
         old = json.loads(meta_path.read_text())
@@ -195,62 +238,47 @@ def prepare_sequence(seq, split, args, pool, window):
             broken = problems(target, old)
             if not broken:
                 return target, old, True
-            print(f"{split}/{seq}: incomplete ({'; '.join(broken)}); preparing it again", flush=True)
-    tmp = root / f".{split}_tmp" / seq  # outside <split>/: the generator treats every folder there as a sequence
+            print(f"{split}/{name}: incomplete ({'; '.join(broken)}); preparing it again", flush=True)
+    tmp = root / f".{split}_tmp" / name  # outside <split>/: the generator treats every folder there as a sequence
     if tmp.exists():
         shutil.rmtree(tmp)
     (tmp / "frames").mkdir(parents=True)
     start = time.monotonic()
-    with open_h5(src) as f:
-        cam = f["davis"][args.camera]
-        images, ts_all, ev = cam["image_raw"], np.asarray(cam["image_raw_ts"], dtype=np.float64), cam["events"]
-        if images.shape[0] != ts_all.shape[0]:
-            raise ValueError(f"{seq}: {images.shape[0]} images but {ts_all.shape[0]} timestamps")
-        keep = increasing(ts_all)
-        if window:
-            rel = ts_all[keep] - ts_all[keep[0]]
-            keep = keep[(rel >= window[0]) & (rel <= window[1])]
-        if len(keep) < 2:
-            raise ValueError(f"{seq}: fewer than 2 frames to keep")
-        origin = float(ts_all[keep[0]])
-        # frames: read contiguous blocks from the file, write PNGs in parallel
-        futures, out_index = [], 0
-        for s in range(0, len(keep), FRAME_BLOCK):
-            idx = keep[s:s + FRAME_BLOCK]
-            lo, hi = int(idx[0]), int(idx[-1]) + 1
-            block = np.asarray(images[lo:hi])[idx - lo]
-            futures.append(pool.submit(save_frames, (block, out_index, str(tmp / "frames"))))
-            out_index += len(idx)
-        np.save(tmp / "frame_ts.npy", ts_all[keep] - origin)
-        # events: binary search for [first frame, last frame] (MVSEC events are time-ordered), then one
-        # sequential pass in large blocks; the pass verifies the order
-        t_first, t_last = ts_all[keep[0]], ts_all[keep[-1]]
-        a, b = bisect_time(ev, t_first, "left"), bisect_time(ev, t_last, "right")
-        print(f"{split}/{seq}: copying {b - a:,} events", flush=True)
-        n, ordered = write_events(ev, a, b, origin, tmp, f"{split}/{seq}")
-        sorted_t = ordered
-        if not ordered:  # not time-ordered after all: the binary search was not valid; select by mask instead
-            print(f"{split}/{seq}: events are not time-ordered; selecting by time mask (slower)", flush=True)
-            t_col = np.asarray(ev[:, 2], dtype=np.float64)
-            sel = np.flatnonzero((t_col >= t_first) & (t_col <= t_last))
-            table = np.asarray(ev[int(sel[0]):int(sel[-1]) + 1])[sel - sel[0]] if sel.size else np.zeros((0, 4))
-            n, _ = write_events(table, 0, len(table), origin, tmp, f"{split}/{seq}")
-        shape = tuple(int(v) for v in images.shape[1:])
-        for fut in futures:
-            fut.result()
-        print(f"{split}/{seq}: {len(keep)} frames written", flush=True)
-    dt = np.diff(ts_all[keep])
-    flow = Path(args.src).expanduser() / "mvsec_raw" / f"{seq}_gt_flow_dist.npz"
-    info = dict(settings=stamp, split=split, sequence=seq, t0_absolute=origin,
-                frames=int(len(keep)), frames_in_file=int(len(ts_all)),
-                frames_dropped_non_increasing=int(len(ts_all) - len(increasing(ts_all))),
-                height=shape[0], width=shape[1], duration_s=float(ts_all[keep[-1]] - origin),
+    images, ev = cam["image_raw"], cam["events"]
+    origin = float(ts_all[idx[0]])
+    # frames: read contiguous blocks from the file, write PNGs in parallel
+    futures, out_index = [], 0
+    for s in range(0, len(idx), FRAME_BLOCK):
+        block_idx = idx[s:s + FRAME_BLOCK]
+        lo, hi = int(block_idx[0]), int(block_idx[-1]) + 1
+        block = np.asarray(images[lo:hi])[block_idx - lo]
+        futures.append(pool.submit(save_frames, (block, out_index, str(tmp / "frames"))))
+        out_index += len(block_idx)
+    np.save(tmp / "frame_ts.npy", ts_all[idx] - origin)
+    # events: binary search for [first frame, last frame] (MVSEC events are time-ordered), then one
+    # sequential pass in large blocks; the pass verifies the order. Inner parts end before their last frame
+    # time (the next part starts there), the last part includes it.
+    t_first, t_last = ts_all[idx[0]], ts_all[idx[-1]]
+    a, b = bisect_time(ev, t_first, "left"), bisect_time(ev, t_last, "right" if last else "left")
+    print(f"{split}/{name}: copying {b - a:,} events", flush=True)
+    n, ordered = write_events(ev, a, b, origin, tmp, f"{split}/{name}")
+    if not ordered:  # not time-ordered after all: the binary search was not valid; select by mask instead
+        print(f"{split}/{name}: events are not time-ordered; selecting by time mask (slower)", flush=True)
+        t_col = np.asarray(ev[:, 2], dtype=np.float64)
+        sel = np.flatnonzero((t_col >= t_first) & ((t_col <= t_last) if last else (t_col < t_last)))
+        table = np.asarray(ev[int(sel[0]):int(sel[-1]) + 1])[sel - sel[0]] if sel.size else np.zeros((0, 4))
+        n, _ = write_events(table, 0, len(table), origin, tmp, f"{split}/{name}")
+    shape = tuple(int(v) for v in images.shape[1:])
+    for fut in futures:
+        fut.result()
+    print(f"{split}/{name}: {len(idx)} frames written", flush=True)
+    dt = np.diff(ts_all[idx])
+    info = dict(settings=stamp, split=split, sequence=name, t0_absolute=origin,
+                frames=int(len(idx)), height=shape[0], width=shape[1], duration_s=float(t_last - origin),
                 frame_interval_ms=dict(median=float(np.median(dt) * 1e3), min=float(dt.min() * 1e3),
                                        max=float(dt.max() * 1e3)),
-                aps_rate_hz=float(1 / np.median(dt)), events=int(n), events_were_sorted=bool(ordered and sorted_t),
-                ground_truth_flow=str(flow) if flow.is_file() else None,
-                ground_truth_flow_note="flow 'timestamps' are on the MVSEC clock: subtract t0_absolute",
-                time=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                aps_rate_hz=float(1 / np.median(dt)), events=int(n), events_were_sorted=bool(ordered),
+                **extra, time=time.strftime("%Y-%m-%dT%H:%M:%S"),
                 script_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                 seconds=round(time.monotonic() - start, 1))
     (tmp / "prepare.json").write_text(json.dumps(info, indent=2))
@@ -265,6 +293,42 @@ def prepare_sequence(seq, split, args, pool, window):
     return target, info, False
 
 
+def prepare_sequence(seq, split, args, pool, window, segment_s=None):
+    """Prepare one MVSEC sequence, whole or cut into parts; returns [(folder, info, skipped)] per part."""
+    src = Path(args.src).expanduser() / "mvsec_raw" / f"{seq}_data.hdf5"
+    if not src.is_file():
+        raise FileNotFoundError(f"{src} (run download_mvsec.py first)")
+    root = Path(args.out).expanduser() if args.out else default_root()
+    flow = Path(args.src).expanduser() / "mvsec_raw" / f"{seq}_gt_flow_dist.npz"
+    results = []
+    with open_h5(src) as f:
+        cam = f["davis"][args.camera]
+        ts_all = np.asarray(cam["image_raw_ts"], dtype=np.float64)
+        if cam["image_raw"].shape[0] != ts_all.shape[0]:
+            raise ValueError(f"{seq}: {cam['image_raw'].shape[0]} images but {ts_all.shape[0]} timestamps")
+        keep = increasing(ts_all)
+        if window:
+            rel = ts_all[keep] - ts_all[keep[0]]
+            keep = keep[(rel >= window[0]) & (rel <= window[1])]
+        if len(keep) < 2:
+            raise ValueError(f"{seq}: fewer than 2 frames to keep")
+        parts = split_parts(seq, ts_all, keep, segment_s)
+        for old in stale_folders(root, split, seq, {name for name, _, _ in parts}):
+            print(f"{split}/{old.name}: removing (prepared with another --segment setting)", flush=True)
+            shutil.rmtree(old)
+        for k, (name, idx, last) in enumerate(parts):
+            segment = None if not segment_s else dict(
+                parent=seq, index=k, parts=len(parts), length_s=segment_s,
+                parent_frames=[int(np.searchsorted(keep, idx[0])), int(np.searchsorted(keep, idx[-1]))])
+            extra = dict(parent_sequence=seq, frames_in_file=int(len(ts_all)),
+                         frames_dropped_non_increasing=int(len(ts_all) - len(increasing(ts_all))),
+                         ground_truth_flow=str(flow) if flow.is_file() else None,
+                         ground_truth_flow_note="flow 'timestamps' are on the MVSEC clock: subtract t0_absolute")
+            results.append(write_part(name, split, idx, last, cam, ts_all, args, pool,
+                                      settings(args, seq, window, segment), root, extra))
+    return results
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--src", default=str(LAB / "evtween" / "data"), help="Folder given to download_mvsec.py --dest")
@@ -274,10 +338,14 @@ def main(argv=None):
     p.add_argument("--camera", default="left", choices=("left", "right"))
     p.add_argument("--window", nargs="+", metavar="SEQ=START:END",
                    help="Keep only this range (s from the first frame) for a sequence")
+    p.add_argument("--segment", nargs="*", metavar="SEQ=SECONDS", default=list(SEGMENTS),
+                   help="Cut a sequence into parts of about this length, <seq>_s00, <seq>_s01, ... "
+                        f"(default: {' '.join(SEGMENTS)}; give --segment alone for none)")
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 1))
     p.add_argument("--force", action="store_true", help="Redo sequences that are already prepared")
     args = p.parse_args(argv)
     windows = parse_windows(args.window)
+    segments = parse_segments(args.segment)
     jobs = [(s, "train") for s in args.train] + [(s, "test") for s in args.test]
     if len({s for s, _ in jobs}) != len(jobs):
         raise SystemExit("A sequence is listed in both splits")
@@ -297,14 +365,15 @@ def main(argv=None):
                 print(f"{split}/{seq}: being prepared by another run right now; skipped", flush=True)
                 continue
             try:
-                target, info, skipped = prepare_sequence(seq, split, args, pool, windows.get(seq))
+                results = prepare_sequence(seq, split, args, pool, windows.get(seq), segments.get(seq))
             finally:
                 lock.release()
-            rows.append(info)
-            print(f"{split}/{seq}: {info['frames']} frames at {info['aps_rate_hz']:.1f} Hz "
-                  f"({info['height']}x{info['width']}), {info['duration_s']:.1f} s, {info['events']:,} events"
-                  + ("  (already prepared)" if skipped else f"  in {info['seconds']} s"), flush=True)
-    missing_flow = [r["sequence"] for r in rows if not r.get("ground_truth_flow")]
+            for _, info, skipped in results:
+                rows.append(info)
+                print(f"{split}/{info['sequence']}: {info['frames']} frames at {info['aps_rate_hz']:.1f} Hz "
+                      f"({info['height']}x{info['width']}), {info['duration_s']:.1f} s, {info['events']:,} events"
+                      + ("  (already prepared)" if skipped else f"  in {info['seconds']} s"), flush=True)
+    missing_flow = sorted({r.get("parent_sequence", r["sequence"]) for r in rows if not r.get("ground_truth_flow")})
     if missing_flow:
         print(f"Note: no ground-truth flow file yet for {missing_flow} (needed later, not for generating events)")
     if absent:
