@@ -11,6 +11,7 @@
 #   EVTWEEN_ROW       learned Evtween sensor row used for MVSEC (the checkpoint has no MVSEC row) [eds]
 #   GPU_JOBS          concurrent GPU processes [4]
 #   SPLITS            splits to generate, test first (small) then train (outdoor_day2, long) ["test train"]
+#   SMOKE_SEQ         sequence used by the smoke test (2 s from 10 s on) [indoor_flying1]
 # Generated events go to <repo>/data_test_evt/mvsec/<split>/<method>/<sequence>/events.npz.
 set -euo pipefail
 
@@ -20,6 +21,7 @@ METHODS="${METHODS:-v2e evis_core dvs_voltmeter fracevent evtween_v8.2_student}"
 EVTWEEN_ROW="${EVTWEEN_ROW:-eds}"
 GPU_JOBS="${GPU_JOBS:-4}"
 SPLITS="${SPLITS:-test train}"
+SMOKE_SEQ="${SMOKE_SEQ:-indoor_flying1}"
 STEP="${1:-all}"
 FLOW="$REPO/benchmarks/optical_flow"
 GEN="$REPO/benchmarks/event_generation/generate_event_streams_v3_fast.py"
@@ -38,11 +40,11 @@ if step prepare; then
 fi
 
 if step smoke; then
-  # 2 s of indoor_flying1 as a separate dataset, so every simulator (and the Evtween sensor row)
+  # 2 s of $SMOKE_SEQ as a separate dataset, so every simulator (and the Evtween sensor row)
   # is tried in minutes before the long runs. Outputs: data_test_evt/mvsec_smoke/test/...
-  echo "== smoke test: every method on 2 s of indoor_flying1"
+  echo "== smoke test: every method on 2 s of $SMOKE_SEQ"
   python "$FLOW/prepare_mvsec.py" --src "$EVTWEEN_DATA" --out "$EVTWEEN_DATA/mvsec_smoke" \
-      --train --test indoor_flying1 --window indoor_flying1=10:12
+      --train --test "$SMOKE_SEQ" --window "$SMOKE_SEQ=10:12"
   # shellcheck disable=SC2086
   python "$GEN" mvsec_smoke test --methods $METHODS --gpu-jobs "$GPU_JOBS" \
       --evtween-sensor "mvsec_smoke=$EVTWEEN_ROW"

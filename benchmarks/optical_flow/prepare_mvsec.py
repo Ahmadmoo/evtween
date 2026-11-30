@@ -215,9 +215,14 @@ def main(argv=None):
     jobs = [(s, "train") for s in args.train] + [(s, "test") for s in args.test]
     if len({s for s, _ in jobs}) != len(jobs):
         raise SystemExit("A sequence is listed in both splits")
-    rows = []
+    rows, absent = [], []
+    raw = Path(args.src).expanduser() / "mvsec_raw"
     with ProcessPoolExecutor(args.workers) as pool:
         for seq, split in jobs:
+            if not (raw / f"{seq}_data.hdf5").is_file():  # not downloaded yet: do the others, rerun later
+                absent.append(seq)
+                print(f"{split}/{seq}: skipped, {raw / (seq + '_data.hdf5')} not downloaded yet", flush=True)
+                continue
             target, info, skipped = prepare_sequence(seq, split, args, pool, windows.get(seq))
             rows.append(info)
             print(f"{split}/{seq}: {info['frames']} frames at {info['aps_rate_hz']:.1f} Hz "
@@ -226,6 +231,8 @@ def main(argv=None):
     missing_flow = [r["sequence"] for r in rows if not r.get("ground_truth_flow")]
     if missing_flow:
         print(f"Note: no ground-truth flow file yet for {missing_flow} (needed later, not for generating events)")
+    if absent:
+        print(f"Not prepared yet (download first, then rerun this command): {absent}")
     print(f"Done: {Path(args.out).expanduser() if args.out else default_root()}")
     return rows
 
