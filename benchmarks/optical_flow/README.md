@@ -65,6 +65,31 @@ Each Evtween output records its sensor row and checkpoint (size and modification
 either changes (a newer snapshot of the same version, another `--evtween-sensor`), rerunning the command
 regenerates it, and everything else is skipped.
 
-## Phase 2 (next)
+## Before training: Option 1 and Option 2
+How every method's test events behave for optical flow, without training any network.
+Results: `benchmarks/notebook/option1_option2_watch.ipynb` (newest run of each option).
+
+**Option 1: warp with ground-truth flow** (`option1_warp.py`; ground truth per window: `flow_gt.py`)
+```bash
+python benchmarks/optical_flow/option1_warp.py mvsec                 # all windows, dt = 1 and 4 (~20-30 min)
+python benchmarks/optical_flow/option1_warp.py mvsec --stride 4      # every 4th window: a quick first look
+python benchmarks/optical_flow/option1_warp.py mvsec --methods evtween_v8.4_student   # one new version (+ real)
+```
+For every window between APS frames, each source's events are moved back to the window start along MVSEC's
+ground-truth flow (scaled or chained exactly as in EV-FlowNet's evaluation code). Scores, per window, then
+mean over windows and over the four test sequences:
+- `fwl`: sharpness after / before warping (Flow Warp Loss, Stoffregen et al. 2020; both images blurred ~1 px);
+  higher = event timing more consistent with the true motion;
+- `fwl_same_count`: every source (real included) thinned to the same number of events in each window, so a
+  method is not rewarded for making more events;
+- `similarity_to_real`: correlation of the warped event image with the real one;
+- `*_vs_real`: per-window ratio to the real events.
+Evaluation region as EV-FlowNet: 256 x 256 central crop, car hood excluded outdoors, valid ground truth only;
+outdoor_day1 on its standard section (800 frames from 222.4 s; `--interval` to change).
+Output: `reports/optical_flow/option1_warp/mvsec/test/<time>/` (summary.csv, windows.csv, figures/).
+
+**Option 2: pretrained E-RAFT** (`option2_eraft.py`): next.
+
+## Phase 2 (later)
 No-training checks on the test events (warping with ground-truth flow, pretrained E-RAFT), then EV-FlowNet
 training per simulator x 3 seeds plus the real-event control and a zero-flow row.
