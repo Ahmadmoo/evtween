@@ -52,16 +52,48 @@ def import_gdown():
     return gdown
 
 
+def supported(function, **kwargs):
+    """Only the keyword arguments this gdown version accepts (its API changes between versions)."""
+    import inspect
+    try:
+        params = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if any(p.kind == p.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def item_fields(item):
+    """(path, id) of one listed file, whatever form this gdown version returns it in."""
+    if isinstance(item, dict):
+        return item.get("path") or item.get("name"), item.get("id")
+    if isinstance(item, (tuple, list)) and not hasattr(item, "id"):
+        return item[1], item[0]
+    return getattr(item, "path", None) or getattr(item, "name", None), getattr(item, "id", None)
+
+
 def list_folder(folder_id):
     """{file name: Drive file id} for every file in the folder and its subfolders (gdown >= 5)."""
     gdown = import_gdown()
-    try:
-        items = gdown.download_folder(id=folder_id, skip_download=True, quiet=True, remaining_ok=True)
-    except TypeError as exc:  # gdown < 5 has no skip_download
-        raise SystemExit('gdown is too old to list a folder without downloading it: pip install -U "gdown>=5"') from exc
+    kwargs = supported(gdown.download_folder, id=folder_id, url=folder_url(folder_id), skip_download=True,
+                       quiet=True, remaining_ok=True)
+    if "skip_download" not in kwargs:
+        raise SystemExit(f"gdown {getattr(gdown, '__version__', '?')} cannot list a folder without downloading it "
+                         f"(download_folder{__import__('inspect').signature(gdown.download_folder)})")
+    if "id" in kwargs:
+        kwargs.pop("url", None)
+    items = gdown.download_folder(**kwargs)
     if not items:
         raise RuntimeError(f"Could not list {folder_url(folder_id)} (empty answer from Google Drive)")
-    return {Path(item.path).name: item.id for item in items}
+    out = {}
+    for item in items:
+        path, fid = item_fields(item)
+        if path and fid:
+            out[Path(path).name] = fid
+    if not out:
+        raise RuntimeError(f"Unexpected listing format from gdown: {items[:2]!r}")
+    return out
 
 
 def check_file(path, kind):
@@ -93,7 +125,11 @@ def fetch(file_id, target, kind):
     gdown = import_gdown()
     part = target.with_name(target.name + ".part")
     print(f"{target.name}: downloading (Drive id {file_id})", flush=True)
-    got = gdown.download(id=file_id, output=str(part), quiet=False, resume=True)
+    kwargs = supported(gdown.download, id=file_id, output=str(part), quiet=False, resume=True)
+    if "id" not in kwargs:
+        kwargs = supported(gdown.download, url=f"https://drive.google.com/uc?id={file_id}", output=str(part),
+                           quiet=False, resume=True)
+    got = gdown.download(**kwargs)
     if not got or not part.is_file() or part.stat().st_size == 0:
         raise RuntimeError("Google Drive did not return the file (quota or permission); rerun later or download "
                            "it in a browser")
@@ -139,8 +175,9 @@ def main(argv=None):
             continue
         try:
             listing = list_folder(FOLDERS[kind])
-        except (RuntimeError, OSError) as exc:
-            failures += [f"{t.name}: {exc}" for _, t in missing]
+        except Exception as exc:  # show gdown's own error, whatever it is
+            failures += [f"{t.name}: listing {folder_url(FOLDERS[kind])} failed: {type(exc).__name__}: {exc}"
+                         for _, t in missing]
             continue
         lower = {name.lower(): (name, fid) for name, fid in listing.items()}
         for seq, target in missing:

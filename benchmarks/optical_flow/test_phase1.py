@@ -196,6 +196,21 @@ def test_download_failures_reported(tmp_path, monkeypatch, capsys):
     assert not list((tmp_path / "mvsec_raw").glob("*.part"))
 
 
+def test_listing_adapts_to_gdown_signature(monkeypatch):
+    # a version without remaining_ok and returning (id, path) tuples
+    def download_folder(url=None, *, id=None, quiet=False, skip_download=False):
+        assert skip_download and id == "F"
+        return [("A1", "sub/x_data.hdf5")]
+    monkeypatch.setitem(sys.modules, "gdown", types.SimpleNamespace(download_folder=download_folder))
+    assert dm.list_folder("F") == {"x_data.hdf5": "A1"}
+
+    def old(url=None, output=None, quiet=False):
+        return []
+    monkeypatch.setitem(sys.modules, "gdown", types.SimpleNamespace(download_folder=old, __version__="4.0"))
+    with pytest.raises(SystemExit):
+        dm.list_folder("F")
+
+
 def test_bad_flow_file_rejected(tmp_path):
     bad = tmp_path / "x_gt_flow_dist.npz"
     np.savez(bad, timestamps=np.arange(2.0))
