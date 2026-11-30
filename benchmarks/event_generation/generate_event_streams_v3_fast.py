@@ -17,6 +17,9 @@ and ground truth, old.generate_one, v3.learned_output, v2.publish):
     that uses it as context (--no-frame-cache turns this off).
   * All other methods run one sequence per task, --jobs tasks at a time, longest sequences first;
     methods listed in --gpu-methods (fracevent by default) share the --gpu-jobs slots instead.
+  * Evtween: any version with a checkpoint in $EVTWEEN_WEIGHTS/<version>/ is accepted as
+    evtween_<version>_student / _teacher (see generate_event_streams.register_evtween_versions), and
+    --evtween-sensor mvsec=eds picks the learned sensor row for a dataset the checkpoint was not trained on.
   * FracEvent runs on CUDA unless FRACEVENT_DEVICE is set (v3 defaults to cpu). Set
     FRACEVENT_DEVICE=cpu and leave fracevent out of --gpu-methods to keep v3's behaviour.
   * Each task gets OMP/MKL/torch threads = CPUs / concurrent tasks, so processes do not
@@ -68,6 +71,34 @@ def interpreter(method, assets):
 
 def output_name(method):
     return "voxels.npz" if method == "v2v" else "events.npz"
+
+
+def evtween_stamp(method, dataset):
+    """What an Evtween output was made with: sensor row and checkpoint file (None for other methods).
+
+    Saved as sensor.json next to events.npz. An output is redone when the sensor row changes
+    (EVTWEEN_SENSOR) or the checkpoint file is replaced (e.g. a newer training snapshot).
+    """
+    if method not in old.EVTWEEN:
+        return None
+    version, mode = old.EVTWEEN[method]
+    ckpt = old.evtween_weights() / version / ("model.pt" if mode == "teacher" else "student.pt")
+    info = ckpt.stat() if ckpt.is_file() else None
+    return dict(dataset=dataset, sensor_row=old.evtween_sensor(dataset), checkpoint=str(ckpt),
+                checkpoint_bytes=info.st_size if info else None,
+                checkpoint_mtime_ns=info.st_mtime_ns if info else None)
+
+
+def stamp_matches(folder, stamp):
+    if stamp is None:
+        return True
+    path = Path(folder) / "sensor.json"
+    if not path.is_file():  # outputs made before stamps existed: valid if no sensor mapping is involved
+        return stamp["sensor_row"] == stamp["dataset"]
+    try:
+        return json.loads(path.read_text()) == stamp
+    except (OSError, ValueError):
+        return False
 
 
 # ---------------------------------------------------------------- locks
@@ -198,18 +229,26 @@ def load_learned(method, dataset, assets, first_output, frame_cache):
     from evtween_worker import load_generator
     version, mode = old.EVTWEEN[method]
     checkout = old.evtween_checkout(version)
-    weights = old.setting("EVTWEEN_WEIGHTS", old.LAB / "evtween-tides-compare/benchmarks/event_generation/checkpoints/evtween_versions")
-    ckpt = weights / version / ("model.pt" if mode == "teacher" else "student.pt")
-    generate = load_generator(checkout, ckpt, dataset, 123, mode, first_output)
+    ckpt = old.evtween_weights() / version / ("model.pt" if mode == "teacher" else "student.pt")
+    if not ckpt.is_file():
+        raise FileNotFoundError(ckpt)
+    if not checkout.is_dir():
+        raise FileNotFoundError(f"No code checkout for Evtween {version} at {checkout} "
+                                f"(set EVTWEEN_CHECKOUTS=\"{version}=/path/to/repo\")")
+    generate = load_generator(checkout, ckpt, old.evtween_sensor(dataset), 123, mode, first_output)
     if frame_cache and cache_frames(sys.modules.get("data"), checkout):
         print("frame cache on", flush=True)
     return generate
 
 
-def publish_and_release(method, raw, target, meta, times, tmp, lock, start, console):
+def publish_and_release(method, raw, target, meta, times, tmp, lock, start, console, stamp=None):
     """v3's publication step; returns an error message or None. Always frees the folder and lock."""
     try:
         v2.publish(method, raw, target, meta, times)
+        if stamp is not None:
+            record = tmp / "sensor.json"
+            record.write_text(json.dumps(stamp, indent=2))
+            os.replace(record, target.parent / "sensor.json")
         record = tmp / "input.json"
         record.write_text(json.dumps(meta, indent=2))
         os.replace(record, target.parent / "input.json")
@@ -250,11 +289,12 @@ def worker(plan_path, report_path):
             errors.append(f"{target}: model not loaded ({load_error})")
             continue
         meta, times = job["meta"], np.asarray(job["times"], dtype=np.float64)
+        stamp = job.get("stamp")
         lock, tmp, handed = None, None, False
         cwd = Path.cwd()
         try:
             lock = acquire(target.parent)
-            if v2.complete(target, meta, times):  # another runner may have finished it meanwhile
+            if v2.complete(target, meta, times) and stamp_matches(target.parent, stamp):  # finished meanwhile
                 print(f"SKIP {target}", file=console, flush=True)
                 continue
             tmp = Path(tempfile.mkdtemp(dir=scratch))
@@ -283,12 +323,12 @@ def worker(plan_path, report_path):
                 if previous is not None:  # at most one publication in flight
                     collect(previous)
                 previous = publisher.submit(publish_and_release, method, raw, target, meta, times,
-                                            tmp, lock, start, console)
+                                            tmp, lock, start, console, stamp)
                 handed = True
             else:
                 raw = old.generate_one(method, dataset, run, assets, tmp, log)
                 handed = True
-                message = publish_and_release(method, raw, target, meta, times, tmp, lock, start, console)
+                message = publish_and_release(method, raw, target, meta, times, tmp, lock, start, console, stamp)
                 if message:
                     errors.append(message)
                     print(message, file=errors_out, flush=True)
@@ -398,9 +438,12 @@ def generate_event_streams(dataset, split, *, methods=None, data_root=None, jobs
             results.append(target)
             candidates.append((method, seq, target))
 
+    stamps = {method: evtween_stamp(method, dataset) for method in methods}
+
     def done(item):
         method, seq, target = item
-        return v2.complete(target, infos[seq]["meta"], infos[seq]["times"])
+        return (v2.complete(target, infos[seq]["meta"], infos[seq]["times"])
+                and stamp_matches(target.parent, stamps[method]))
 
     with skip_testzip(not verify_existing), ThreadPoolExecutor(min(32, cpus * 2)) as pool:
         flags = list(pool.map(done, candidates))
@@ -454,17 +497,17 @@ def generate_event_streams(dataset, split, *, methods=None, data_root=None, jobs
         print(f"Prepared {len(needed) - len(failed)} sequences "
               f"({sum(len(infos[s]['files']) for s in needed)} frames, {len(gt_seqs)} with ground truth)", flush=True)
 
-        def job(seq, target):
+        def job(seq, target, method):
             info = infos[seq]
             gt = scratch / "gt" / f"{seq.name}.npz"
-            return dict(target=str(target), meta=info["meta"], times=info["times"].tolist(),
+            return dict(target=str(target), meta=info["meta"], times=info["times"].tolist(), stamp=stamps[method],
                         gt=str(gt) if gt.is_file() else None,
                         frames=[str(scratch / "frames" / seq.name / f"{i:06d}.png") for i in range(len(info["files"]))])
 
         # 3. run: model methods as --gpu-jobs long workers each; the rest one sequence per task
         cpu_tasks, gpu_tasks = [], []
         for method, items in pending.items():
-            jobs_list = [job(seq, target) for seq, target in items if seq not in failed]
+            jobs_list = [job(seq, target, method) for seq, target in items if seq not in failed]
             if not jobs_list:
                 continue
             plan = dict(method=method, dataset=dataset, assets=str(assets), scratch=str(scratch),
@@ -521,4 +564,11 @@ if __name__ == "__main__":
                         help="fully decompress existing outputs before skipping them (slow; v3 behaviour)")
     parser.add_argument("--no-frame-cache", dest="frame_cache", action="store_false",
                         help="decode frames on every use in Evtween workers, exactly as generate.py does")
-    generate_event_streams(**vars(parser.parse_args()))
+    parser.add_argument("--evtween-sensor", nargs="+", metavar="DATASET=ROW", default=[],
+                        help="learned sensor row Evtween uses for a dataset it was not trained on, e.g. mvsec=eds "
+                             "(same as EVTWEEN_SENSOR; recorded in sensor.json, outputs are redone when it changes)")
+    cli = vars(parser.parse_args())
+    mapping = dict(old.pairs(os.environ.get("EVTWEEN_SENSOR")), **old.pairs(",".join(cli.pop("evtween_sensor"))))
+    if mapping:
+        os.environ["EVTWEEN_SENSOR"] = ",".join(f"{k}={v}" for k, v in mapping.items())
+    generate_event_streams(**cli)

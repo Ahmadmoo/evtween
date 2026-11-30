@@ -26,14 +26,62 @@ EVTWEEN["evtween_v7_teacher"] = ("v7", "teacher")
 EVTWEEN["evtween_v7_student"] = ("v7", "student")
 EVTWEEN["evtween_v8_student"] = ("V8", "student")
 EVTWEEN["evtween_v8.2_student"] = ("v8.2", "student")
-METHODS = (*BASELINES, "fracevent", *EVTWEEN)
 
 
 def setting(key, default):
     return Path(os.environ.get(key, default)).expanduser().resolve()
 
 
+def evtween_weights():
+    return setting("EVTWEEN_WEIGHTS", LAB / "evtween-tides-compare" /
+                   "benchmarks/event_generation/checkpoints/evtween_versions")
+
+
+def pairs(text):
+    """'a=b, c=d' -> {'a': 'b', 'c': 'd'} (used by the EVTWEEN_* environment settings)."""
+    out = {}
+    for item in filter(None, (s.strip() for s in (text or "").split(","))):
+        key, sep, value = item.partition("=")
+        if not sep or not key.strip() or not value.strip():
+            raise ValueError(f"Expected NAME=VALUE, got {item!r}")
+        out[key.strip()] = value.strip()
+    return out
+
+
+def register_evtween_versions():
+    """Any new Evtween version works without editing this file.
+
+    A version is added as evtween_<version>_student / evtween_<version>_teacher when
+      * its checkpoint exists: $EVTWEEN_WEIGHTS/<version>/student.pt (or model.pt for the teacher), or
+      * it is listed in EVTWEEN_VERSIONS (comma separated, e.g. "v8.5,v9").
+    Its code checkout is found by evtween_checkout(version) (see there).
+    """
+    found = []
+    weights = evtween_weights()
+    if weights.is_dir():
+        for folder in sorted(p for p in weights.iterdir() if p.is_dir()):
+            for name, mode in (("student.pt", "student"), ("model.pt", "teacher")):
+                if (folder / name).is_file():
+                    found.append((folder.name, mode))
+    for version in filter(None, (s.strip() for s in os.environ.get("EVTWEEN_VERSIONS", "").split(","))):
+        found += [(version, "student"), (version, "teacher")]
+    known = set(EVTWEEN.values())
+    for version, mode in found:
+        name = f"evtween_{version}_{mode}"
+        if (version, mode) not in known and name not in EVTWEEN and "/" not in version:
+            EVTWEEN[name] = (version, mode)
+
+
+register_evtween_versions()
+METHODS = (*BASELINES, "fracevent", *EVTWEEN)
+
+
 def evtween_checkout(version):
+    """Code checkout used to run an Evtween version.
+
+    Order: the fixed settings below; EVTWEEN_CHECKOUTS="v8.5=/path/to/repo,..."; otherwise
+    <lab>/evtween_bnchmark-<version> (the convention of the existing checkouts).
+    """
     paths = {
         "v5.2": ("EVTWEEN_V52_ROOT", LAB / "evtween_bnchmark-v5.2"),
         "v5.3": ("EVTWEEN_V53_ROOT", PROJECT),
@@ -41,7 +89,22 @@ def evtween_checkout(version):
         "V8": ("EVTWEEN_V8_ROOT", LAB / "evtween_bnchmark-v8"),
         "v8.2": ("EVTWEEN_V82_ROOT", LAB / "evtween_bnchmark-v8.2"),
     }
-    return setting(*paths[version])
+    extra = pairs(os.environ.get("EVTWEEN_CHECKOUTS"))
+    if version in extra:
+        return Path(extra[version]).expanduser().resolve()
+    if version in paths:
+        return setting(*paths[version])
+    return (LAB / f"evtween_bnchmark-{version}").resolve()
+
+
+def evtween_sensor(dataset):
+    """Which learned sensor row of the checkpoint Evtween uses for `dataset`.
+
+    A checkpoint holds one learned camera row per training dataset (e.g. hqevfi, bsergb, eds). For a
+    dataset it was not trained on (gopro, mvsec, ...), EVTWEEN_SENSOR maps it to one of those rows,
+    e.g. EVTWEEN_SENSOR="mvsec=eds,gopro=eds". Unmapped datasets use their own name, as before.
+    """
+    return pairs(os.environ.get("EVTWEEN_SENSOR")).get(dataset, dataset)
 
 
 def run_logged(command, log):
@@ -77,9 +140,7 @@ def generate_one(method, dataset, run, assets, work, log):
     else:
         version, mode = EVTWEEN[method]
         checkout = evtween_checkout(version)
-        weights = setting("EVTWEEN_WEIGHTS", LAB / "evtween-tides-compare" /
-                          "benchmarks/event_generation/checkpoints/evtween_versions")
-        checkpoint = weights / version / ("model.pt" if mode == "teacher" else "student.pt")
+        checkpoint = evtween_weights() / version / ("model.pt" if mode == "teacher" else "student.pt")
         if not checkpoint.is_file():
             raise FileNotFoundError(checkpoint)
         seq = work / "sequence"
@@ -92,7 +153,7 @@ def generate_one(method, dataset, run, assets, work, log):
                 raise ValueError("Teacher requires recorded ground truth")
             (seq / "teacher_gt.npz").symlink_to(gt)
         command = [setting("EVTWEEN_PYTHON", sys.executable), HERE / "evtween_worker.py",
-                   checkout, checkpoint, seq, raw, dataset, "123", mode]
+                   checkout, checkpoint, seq, raw, evtween_sensor(dataset), "123", mode]
     run_logged(command, log)
     return raw
 

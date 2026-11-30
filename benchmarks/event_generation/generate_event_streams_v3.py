@@ -42,9 +42,8 @@ def learned_output(method, dataset, assets, run, work, generate):
         raw = work / "raw.npz"
         if generate is None:
             checkout = old.evtween_checkout(version)
-            weights = old.setting("EVTWEEN_WEIGHTS", old.LAB / "evtween-tides-compare/benchmarks/event_generation/checkpoints/evtween_versions")
-            ckpt = weights / version / ("model.pt" if mode == "teacher" else "student.pt")
-            generate = load_generator(checkout, ckpt, dataset, 123, mode, raw)
+            ckpt = old.evtween_weights() / version / ("model.pt" if mode == "teacher" else "student.pt")
+            generate = load_generator(checkout, ckpt, old.evtween_sensor(dataset), 123, mode, raw)
         generate(seq_input, raw)
     return raw, generate
 
