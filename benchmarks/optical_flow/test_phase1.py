@@ -146,6 +146,35 @@ def test_prepare_layout_times_events(tmp_path, monkeypatch):
     assert skipped
 
 
+def test_prepare_redoes_incomplete_and_locks(tmp_path, monkeypatch):
+    fake_h5py(monkeypatch)
+    raw = tmp_path / "data" / "mvsec_raw"
+    raw.mkdir(parents=True)
+    write_fake(raw / "indoor_flying3_data.hdf5", n_frames=20)
+    out = tmp_path / "data" / "mvsec"
+    args = args_for(tmp_path / "data", out)
+    target, info, _ = pm.prepare_sequence("indoor_flying3", "test", args, InlinePool(), None)
+    assert pm.problems(target, info) == []
+    # what the collision left behind: frames and an event file missing, prepare.json present
+    for png in sorted((target / "frames").glob("*.png"))[:5]:
+        png.unlink()
+    (target / "ev_x.npy").unlink()
+    assert len(pm.problems(target, info)) == 2
+    target, info, skipped = pm.prepare_sequence("indoor_flying3", "test", args, InlinePool(), None)
+    assert not skipped and pm.problems(target, info) == []
+    # a second run while the first holds the sequence's lock: skipped, nothing touched
+    lock = pm.SequenceLock(out, "test", "indoor_flying3")
+    with pytest.raises(BlockingIOError):
+        pm.SequenceLock(out, "test", "indoor_flying3")
+    rows = pm.main(["--src", str(tmp_path / "data"), "--out", str(out), "--train", "--test", "indoor_flying3",
+                    "--workers", "1"])
+    assert rows == []
+    lock.release()
+    rows = pm.main(["--src", str(tmp_path / "data"), "--out", str(out), "--train", "--test", "indoor_flying3",
+                    "--workers", "1"])
+    assert len(rows) == 1
+
+
 def test_prepare_window_and_unsorted(tmp_path, monkeypatch):
     fake_h5py(monkeypatch)
     raw = tmp_path / "mvsec_raw"

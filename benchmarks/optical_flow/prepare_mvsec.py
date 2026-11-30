@@ -26,6 +26,7 @@ Example:
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+import fcntl
 import hashlib
 import json
 import os
@@ -133,6 +134,45 @@ def write_events(ev, a, b, origin, folder, label="", report_every=60.0):
     return n, ordered
 
 
+def problems(target, info):
+    """What is missing or inconsistent in a prepared sequence folder (empty list = complete)."""
+    out = []
+    try:
+        n_png = sum(1 for _ in (target / "frames").glob("*.png"))
+        n_ts = len(np.load(target / "frame_ts.npy", mmap_mode="r"))
+    except (OSError, ValueError) as exc:
+        return [f"frames: {exc}"]
+    if not n_png == n_ts == info.get("frames"):
+        out.append(f"{n_png} PNG frames, {n_ts} timestamps, {info.get('frames')} expected")
+    for k in "txyp":
+        try:
+            n = len(np.load(target / f"ev_{k}.npy", mmap_mode="r"))
+        except (OSError, ValueError) as exc:
+            out.append(f"ev_{k}.npy: {type(exc).__name__}")
+            continue
+        if n != info.get("events"):
+            out.append(f"ev_{k}.npy: {n:,} events, {info.get('events'):,} expected")
+    return out
+
+
+class SequenceLock:
+    """Exclusive per-sequence lock, so two prepare runs never work on the same folder at once."""
+
+    def __init__(self, root, split, seq):
+        folder = root / ".locks"
+        folder.mkdir(parents=True, exist_ok=True)
+        self.stream = (folder / f"{split}_{seq}.lock").open("a")
+        try:
+            fcntl.flock(self.stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.stream.close()
+            raise
+
+    def release(self):
+        fcntl.flock(self.stream, fcntl.LOCK_UN)
+        self.stream.close()
+
+
 def settings(args, seq, window):
     return dict(camera=args.camera, window_s=list(window) if window else None,
                 frames="APS image_raw, native 346x260, gray replicated to RGB, no crop/resize/interpolation",
@@ -152,7 +192,10 @@ def prepare_sequence(seq, split, args, pool, window):
     if meta_path.is_file() and not args.force:
         old = json.loads(meta_path.read_text())
         if old.get("settings") == stamp:
-            return target, old, True
+            broken = problems(target, old)
+            if not broken:
+                return target, old, True
+            print(f"{split}/{seq}: incomplete ({'; '.join(broken)}); preparing it again", flush=True)
     tmp = root / f".{split}_tmp" / seq  # outside <split>/: the generator treats every folder there as a sequence
     if tmp.exists():
         shutil.rmtree(tmp)
@@ -238,7 +281,7 @@ def main(argv=None):
     jobs = [(s, "train") for s in args.train] + [(s, "test") for s in args.test]
     if len({s for s, _ in jobs}) != len(jobs):
         raise SystemExit("A sequence is listed in both splits")
-    rows, absent = [], []
+    rows, absent, busy = [], [], []
     raw = Path(args.src).expanduser() / "mvsec_raw"
     with ProcessPoolExecutor(args.workers) as pool:
         for seq, split in jobs:
@@ -246,7 +289,17 @@ def main(argv=None):
                 absent.append(seq)
                 print(f"{split}/{seq}: skipped, {raw / (seq + '_data.hdf5')} not downloaded yet", flush=True)
                 continue
-            target, info, skipped = prepare_sequence(seq, split, args, pool, windows.get(seq))
+            root = Path(args.out).expanduser() if args.out else default_root()
+            try:
+                lock = SequenceLock(root, split, seq)
+            except BlockingIOError:
+                busy.append(seq)
+                print(f"{split}/{seq}: being prepared by another run right now; skipped", flush=True)
+                continue
+            try:
+                target, info, skipped = prepare_sequence(seq, split, args, pool, windows.get(seq))
+            finally:
+                lock.release()
             rows.append(info)
             print(f"{split}/{seq}: {info['frames']} frames at {info['aps_rate_hz']:.1f} Hz "
                   f"({info['height']}x{info['width']}), {info['duration_s']:.1f} s, {info['events']:,} events"
@@ -256,6 +309,8 @@ def main(argv=None):
         print(f"Note: no ground-truth flow file yet for {missing_flow} (needed later, not for generating events)")
     if absent:
         print(f"Not prepared yet (download first, then rerun this command): {absent}")
+    if busy:
+        print(f"Skipped, another prepare run is working on them (rerun when it has finished): {busy}")
     print(f"Done: {Path(args.out).expanduser() if args.out else default_root()}")
     return rows
 
