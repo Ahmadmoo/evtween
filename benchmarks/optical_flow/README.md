@@ -111,7 +111,15 @@ window: flow error against ground truth (dense; sparse at the real events' pixel
 First run: E-RAFT is cloned to `~/.cache/evtween/E-RAFT` (or `$ERAFT_ROOT`) and its MVSEC checkpoints are
 downloaded there. GPU: all (sequence, source) streams of a step run as one batch; `--threads` CPU threads
 prepare the next step meanwhile.
-Output: `reports/optical_flow/option2_eraft/mvsec/test/<time>/` (summary.csv, gate.csv, windows.csv, figures/).
+`--same-count`: a second run where every method's events are thinned to the real event count of each window
+before E-RAFT (folder `<time>-same-count`), so event density neither helps nor hurts; the notebook shows both.
+**Read outdoor_day1 first:** it is the only sequence inside E-RAFT's training domain (real-event error 0.28 px;
+1.4-2.3 px indoors, where agreement with the real events' flow says little about motion).
+Output: `reports/optical_flow/option2_eraft/mvsec/test/<time>/` (summary.csv, gate.csv, ci.csv, windows.csv, figures/).
+
+**Confidence intervals** (`flow_stats.py`, `ci.csv` of both options): per-window difference between every two
+sources, 95 % interval from a block bootstrap over consecutive windows (neighbouring windows are correlated);
+`*` in the notebook = the interval excludes 0. Older runs: `--resummarize <run folder>` adds ci.csv.
 
 ## Phase 2 (later)
 No-training checks on the test events (warping with ground-truth flow, pretrained E-RAFT), then EV-FlowNet

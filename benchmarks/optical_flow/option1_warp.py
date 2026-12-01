@@ -27,6 +27,8 @@ Output: reports/optical_flow/option1_warp/<dataset>/<split>/<time>/
   summary.csv   per dt, sequence and method (and the mean over sequences): mean / std over windows, the mean
                 per-window ratio to real (*_vs_real) and the share of the real sharpening gain (gain_share*)
   timing.csv    per sequence and source: events per tenth of the frame interval, distinct timestamps
+  ci.csv        paired 95 % intervals of per-window differences between sources (fwl_same_count,
+                similarity_to_real), block bootstrap over consecutive windows (flow_stats.py)
   figures/      the same sample windows for every source: APS frame, ground-truth flow, events before and
                 after warping
   config.json
@@ -51,6 +53,7 @@ from PIL import Image, ImageDraw
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import flow_gt  # noqa: E402
+import flow_stats  # noqa: E402
 
 PROJECT = HERE.parents[1]
 REAL = "real"
@@ -333,6 +336,10 @@ def summarize(run_dir):
     order = {s: i for i, s in enumerate(dict.fromkeys([REAL, *df.source]))}
     out = out.sort_values(["dt", "sequence", "source"], key=lambda c: c.map(order) if c.name == "source" else c)
     out.to_csv(run_dir / "summary.csv", index=False)
+    # paired confidence intervals between sources (block bootstrap over consecutive windows)
+    ci = [flow_stats.paired_intervals(df, m, "dt", ["frame"], "frame") for m in ("fwl_same_count", "similarity_to_real")
+          if m in df]
+    pd.concat(ci, ignore_index=True).rename(columns={"group": "dt"}).to_csv(run_dir / "ci.csv", index=False)
     return out
 
 

@@ -96,6 +96,25 @@ def test_end_to_end_with_stand_in(tmp_path):
     assert (out / "summary.csv").read_text() == before
 
 
+def test_same_count(tmp_path):
+    root = two_sequences(tmp_path)
+    out = o2.main(["mvsec", "--events-root", str(root), "--out", str(tmp_path / "rep"), "--samples", "0",
+                   "--same-count", "--models", "45"], predictor_factory=FakePredictor)
+    assert json.loads((out / "config.json").read_text())["same_count"] is True
+    w = pd.read_csv(out / "windows.csv")
+    real = w[w.source == "real"].set_index(["sequence", "index"]).events
+    for src in ("dense", "good", "bad", "framestamp"):
+        s = w[w.source == src].set_index(["sequence", "index"])
+        assert (s.events == np.minimum(s.events_original, real.reindex(s.index))).all()
+    dense = w[w.source == "dense"]
+    assert (dense.events_original > dense.events).all()  # 3x the events: thinned
+    assert (w[w.source == "real"].events == w[w.source == "real"].events_original).all()
+    ci = pd.read_csv(out / "ci.csv")
+    good_bad = ci[(ci.a == "bad") & (ci.b == "good") & (ci.metric == "epe_dense") &
+                  (ci.sequence == "mean over sequences")].iloc[0]
+    assert good_bad["diff"] > 0 and good_bad["significant"]  # zero flow is worse than ground truth
+
+
 def test_windows_and_ranges(tmp_path):
     from test_flow_gt import write_gt
     import flow_gt

@@ -106,6 +106,9 @@ def test_ranking_on_known_motion(tmp_path):
     assert len(list((out / "figures").glob("*.png"))) == 2
     cfg = json.loads((out / "config.json").read_text())
     assert cfg["option"].startswith("Option 1") and cfg["methods"] == ["bad", "dense", "framestamp", "good"]
+    ci = pd.read_csv(out / "ci.csv")
+    gb = ci[(ci.dt == 8) & (ci.a == "bad") & (ci.b == "good") & (ci.metric == "fwl_same_count")].iloc[0]
+    assert gb["diff"] < 0 and gb["significant"]  # shuffled timing is clearly less sharp
     # rebuilding the summary from windows.csv gives the same table
     before = (out / "summary.csv").read_text()
     o1.main(["--resummarize", str(out)])

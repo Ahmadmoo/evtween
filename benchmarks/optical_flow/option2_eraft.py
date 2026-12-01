@@ -17,6 +17,12 @@ Scores per window and source (real events and every method):
     and FracEvent-style outliers (EPE > 3 px and > 5 % of the flow);
   * epe_to_real: difference between E-RAFT's prediction from the method's events and from the real events
     (no ground truth needed): 0 = the network sees the same motion as in the real events.
+--same-count: in every window each method's events are randomly thinned to the real camera's event count
+before E-RAFT sees them (the real events are untouched), so a method is not favoured or penalised for its event
+density (run it as a second run; the notebook shows both side by side).
+Confidence intervals (ci.csv, flow_stats.py): paired per-window differences between every two sources with a
+block bootstrap over consecutive windows.
+
 Gate: on the real events of outdoor_day1 the dense / sparse EPE must come close to E-RAFT's paper
 (45 Hz: 0.27 / 0.24, 20 Hz: 0.47 / 0.46); otherwise the conversion of the events is wrong.
 
@@ -24,7 +30,7 @@ Resources: all sources of all sequences run as one GPU batch per step (one strea
 CPU threads cut the next step's events, ground truth and masks while the GPU runs the current step.
 
 Output: reports/optical_flow/option2_eraft/<dataset>/<split>/<time>/
-  windows.csv, summary.csv (per model, sequence and source, and the mean over sequences), gate.csv,
+  windows.csv, summary.csv (per model, sequence and source, and the mean over sequences), gate.csv, ci.csv,
   figures/ (APS frame, ground-truth flow, each source's events and predicted flow), config.json
 
 Setup (automatic unless --no-auto-setup): E-RAFT is cloned to $ERAFT_ROOT (default ~/.cache/evtween/E-RAFT)
@@ -44,6 +50,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import zlib
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -51,6 +58,7 @@ from PIL import Image, ImageDraw
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import flow_gt  # noqa: E402
+import flow_stats  # noqa: E402
 from option1_warp import REAL, find_sources  # noqa: E402
 
 PROJECT = HERE.parents[1]
@@ -183,6 +191,15 @@ def model_windows(model, seq, frame_rel, frame_abs, gt, origin):
     return out
 
 
+def thin(cut, n, key):
+    """Random subset of n events of a window (kept in time order); unchanged if it has n or fewer."""
+    t = cut[0]
+    if len(t) <= n:
+        return cut
+    idx = np.sort(np.random.default_rng(zlib.crc32(repr(key).encode())).choice(len(t), size=n, replace=False))
+    return tuple(a[idx] for a in cut)
+
+
 def crop(a):
     return a[..., TOP:TOP + CROP, LEFT:LEFT + CROP]
 
@@ -250,15 +267,26 @@ class Group:
             valid[HOOD_ROW:, :] = False
         return crop(np.stack([u, v]).astype(np.float32)), crop(valid)
 
-    def prepare(self, w, predictor, first):
+    def prepare(self, w, predictor, first, same_count=False):
         """Everything the CPU can do for one window: events, the network's CPU-side input, ground truth,
-        masks. The previous window's input is only built for the first step (later it is the cached one)."""
+        masks. The previous window's input is only built for the first step (later it is the cached one).
+        same_count: every method's events thinned to the real event count of that window."""
         gt, valid = self.ground_truth(w["gt"])
         news = {s: self.cut(s, *w["new"]) for s in self.sources}
-        inputs = {s: (predictor.cpu_part(*self.cut(s, *w["old"])) if first else None, predictor.cpu_part(*news[s]))
+        olds = {s: self.cut(s, *w["old"]) for s in self.sources} if first else {}
+        original = {s: len(c[0]) for s, c in news.items()}
+        if same_count:
+            for part, cuts in (("new", news), ("old", olds)):
+                if REAL not in cuts:
+                    continue
+                n = len(cuts[REAL][0])
+                for s in self.sources:
+                    if s != REAL:
+                        cuts[s] = thin(cuts[s], n, (self.seq, w["index"], s, part))
+        inputs = {s: (predictor.cpu_part(*olds[s]) if first else None, predictor.cpu_part(*news[s]))
                   for s in self.sources}
         masks = {s: event_mask(c[1], c[2]) for s, c in news.items()}
-        return dict(window=w, gt=gt, valid=valid, news=news, inputs=inputs, masks=masks)
+        return dict(window=w, gt=gt, valid=valid, news=news, inputs=inputs, masks=masks, original=original)
 
 
 # ------------------------------------------------------------------------------------------- run
@@ -281,7 +309,8 @@ def run_model(model, groups, predictor, args, figures):
 
     def prepare_step(s):
         active = [g for g in groups if s < len(wins[g.seq])]
-        return active, list(pool.map(lambda g: g.prepare(wins[g.seq][s], predictor, s == 0), active))
+        return active, list(pool.map(lambda g: g.prepare(wins[g.seq][s], predictor, s == 0, args.same_count),
+                                     active))
 
     future = stepper.submit(prepare_step, 0)
     start = last = time.monotonic()
@@ -316,7 +345,8 @@ def run_model(model, groups, predictor, args, figures):
                          "sparse_own": prep["valid"] & prep["masks"][src]}
                 row = dict(model=model, sequence=g.seq, index=w["index"], frame=w["frame"], t0=w["new"][0],
                            t1=w["new"][1], window_ms=(w["new"][1] - w["new"][0]) * 1e3, source=src,
-                           events=len(prep["news"][src][0]), **flow_metrics(pred[src], prep["gt"], masks))
+                           events=len(prep["news"][src][0]), events_original=prep["original"][src],
+                           **flow_metrics(pred[src], prep["gt"], masks))
                 if src != REAL:
                     d = np.hypot(*(pred[src] - pred[REAL]))
                     row["epe_to_real_dense"] = float(d[prep["valid"]].mean()) if prep["valid"].any() else np.nan
@@ -414,6 +444,9 @@ def summarize(run_dir):
     gate = pd.DataFrame(gate, columns=["model", "dense_epe", "paper_dense_epe", "sparse_epe", "paper_sparse_epe",
                                        "windows"])
     gate.to_csv(run_dir / "gate.csv", index=False)
+    ci = [flow_stats.paired_intervals(df, m, "model", ["index"], "index") for m in ("epe_to_real_dense", "epe_dense")
+          if m in df]
+    pd.concat(ci, ignore_index=True).rename(columns={"group": "model"}).to_csv(run_dir / "ci.csv", index=False)
     return out, gate
 
 
@@ -443,6 +476,8 @@ def main(argv=None, predictor_factory=None):
     p.add_argument("--threads", type=int, default=min(16, os.cpu_count() or 4), help="CPU threads preparing steps")
     p.add_argument("--max-windows", type=int, default=0, help="At most this many windows per sequence (0 = all)")
     p.add_argument("--samples", type=int, default=3, help="Figure windows per sequence (45 Hz model)")
+    p.add_argument("--same-count", action="store_true",
+                   help="Thin every method's events to the real event count of each window before E-RAFT")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", help="Report folder")
     p.add_argument("--resummarize", metavar="RUN_DIR", help="Only rebuild summary.csv / gate.csv of a run")
@@ -461,14 +496,16 @@ def main(argv=None, predictor_factory=None):
         dropped = g.info.get("frames_dropped_non_increasing", 0)
         if g.seq in ERAFT_RANGES["45"] and dropped:
             print(f"Warning: {g.seq} had {dropped} frames dropped in prepare; E-RAFT's frame numbers may be shifted")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + ("-same-count" if args.same_count else "")
     out = Path(args.out) if args.out else (PROJECT / "reports" / "optical_flow" / "option2_eraft" / args.dataset /
-                                           args.split / datetime.now().strftime("%Y%m%d-%H%M%S"))
+                                           args.split / stamp)
     out.mkdir(parents=True, exist_ok=True)
     if predictor_factory is None:
         eraft_root = ensure_eraft(args.eraft_root, args.models, args.auto)
         predictor_factory = lambda model: ERaftPredictor(eraft_root, model, args.device)  # noqa: E731
     (out / "config.json").write_text(json.dumps(dict(
-        option="Option 2: pretrained E-RAFT", dataset=args.dataset, split=args.split, events_root=str(root),
+        option="Option 2: pretrained E-RAFT", same_count=args.same_count, dataset=args.dataset, split=args.split,
+        events_root=str(root),
         methods=methods, sequences=[g.seq for g in groups], models=args.models, max_windows=args.max_windows,
         eraft=ERAFT_URL, eraft_root=str(args.eraft_root), ranges=ERAFT_RANGES, paper=PAPER,
         crop=dict(top=TOP, left=LEFT, size=CROP), hood_row=HOOD_ROW, device=args.device, threads=args.threads,
@@ -486,7 +523,7 @@ def main(argv=None, predictor_factory=None):
     import pandas as pd
     pd.DataFrame(rows).to_csv(out / "windows.csv", index=False)
     print_summary(*summarize(out))
-    print(f"Report: {out} (summary.csv, gate.csv, windows.csv, figures/)")
+    print(f"Report: {out} (summary.csv, gate.csv, ci.csv, windows.csv, figures/)")
     return out
 
 
