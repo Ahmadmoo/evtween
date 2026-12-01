@@ -7,16 +7,17 @@ from torch.utils.data import DataLoader, Subset
 from data import collate, datasets
 from model import build_model, warp
 
-# event-guided frame interpolation with the teacher's path: RGB frames at the hidden frame times vs the real hidden frames.
-# blend: (1 - tau) I0 + tau I1; frames only: z = 0 (v8: no motion, a cross-fade in linear light); student: z from frames (world model);
-# teacher: z from the real events. All warp and blend the RGB keyframes exactly as render() does (in linear light)
+# event-guided frame interpolation with the note path: RGB frames at the hidden frame times vs the real hidden frames.
+# blend: (1 - tau) I0 + tau I1; no code: z = 0 (no motion, a cross-fade in linear light); student: F + a draw of the guesser's
+# note (frames only); teacher: F + a draw of the note writer's note (real events). All warp and blend the RGB keyframes
+# exactly as render() does (in linear light). v9: F needs the video backbone for every row but blend
 ap = argparse.ArgumentParser()
 ap.add_argument("--ckpt", required=True)
 ap.add_argument("--split", default="test")
 ap.add_argument("--n", type=int, default=200, help="samples per dataset, spread over the split")
 ap.add_argument("--crop", type=int, default=None, help="center crop size (default: the checkpoint's data.crop; large = full frame)")
 ap.add_argument("--skip", nargs="*", default=[], help="hidden frames per gap, e.g. bsergb=3 (default: as trained)")
-ap.add_argument("--student", action="store_true", help="also the student (needs a trained student in the checkpoint)")
+ap.add_argument("--student", action="store_true", help="also the student (frames only)")
 ap.add_argument("--offsets", nargs="*", type=float, default=[], help="also the teacher at tau + offset (ms): finds an event-frame time offset")
 ap.add_argument("--datasets", nargs="*", default=None, help="only these, e.g. eds (the figure shows the first)")
 ap.add_argument("--out", default="interp.png")
@@ -25,11 +26,9 @@ args = ap.parse_args()
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 ck = torch.load(args.ckpt, map_location=dev, weights_only=False)
 cfg = ck["cfg"]
-if not args.student:  # the frozen video backbone is only needed by the student: don't load it
-    cfg["model"]["backbone"] = "none"
 model = build_model(cfg).to(dev).eval()
-own = model.state_dict()
-model.load_state_dict({k: v for k, v in ck["model"].items() if k in own and own[k].shape == v.shape}, strict=False)
+model.load_state_dict(ck["model"], strict=False)
+gen = torch.Generator(dev).manual_seed(0)
 D = cfg["data"]
 D["crop"] = args.crop or D["crop"]
 for kv in args.skip:
@@ -71,7 +70,7 @@ def scores(pred, gt):
     return torch.stack(out, 1)
 
 
-names = ["blend", "frames only (z=0)"] + (["student (frames)"] if args.student else []) + ["teacher (frames + events)"]
+names = ["blend", "no code (z=0)"] + (["student (frames)"] if args.student else []) + ["teacher (frames + events)"]
 cols = ["PSNR", "SSIM"] + (["LPIPS"] if lp is not None else [])
 shown = None
 for name, ds in datasets(D, args.split, False).items():
@@ -87,10 +86,11 @@ for name, ds in datasets(D, args.split, False).items():
         g = model.gammas[b["ds"]].view(-1, 1, 1, 1)
         with torch.no_grad():
             p = model.prepare(b["i0"], b["i1"], b["ds"], b.get("cfa"))
-            zt = model.encode(p, b["voxel"])
-            z = {"frames only (z=0)": torch.zeros_like(zt), "teacher (frames + events)": zt}
+            f = model.predict(b["ctx"], b["ctx_tau"], b["dt"])
+            zt = model.code(f, model.encode(p, b["voxel"], f), gen)
+            z = {"no code (z=0)": torch.zeros_like(zt), "teacher (frames + events)": zt}
             if args.student:
-                z["student (frames)"] = model.predict(b["ctx"], b["ctx_tau"], b["dt"])
+                z["student (frames)"] = model.code(f, model.guess(f), gen)
             s = {m: model.decode(p, z[m]) for m in z}
             for j in range(b["mid"].shape[1]):
                 tau, gt = b["mid_tau"][:, j], b["mid"][:, j]

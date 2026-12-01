@@ -217,9 +217,11 @@ class Backbone(nn.Module):
 
 
 class Student(nn.Module):
-    # frozen video backbone (or LoRA-tuned) on the context frames + conv head: the time slots stacked on channels, ConvNeXt
-    # blocks on the token grid, then 16 / patch cells per token side. No position code and no attention: any image size
-    def __init__(self, backbone, dim, depth, patch=16, lora_rank=0, lora_blocks=8, context=4):
+    # the image side: frozen video backbone (or LoRA-tuned) on the context frames + conv head: the time slots stacked on
+    # channels, ConvNeXt blocks on the token grid, then 16 / patch cells per token side. No position code and no attention:
+    # any image size. I0, I1 at full resolution through a conv encoder join on the code grid, then 2 more blocks there:
+    # the pixel detail the 16 px tokens lack. Its last layer starts at 0 (the branch starts as no change)
+    def __init__(self, backbone, dim, depth, patch=16, lora_rank=0, lora_blocks=8, context=4, width=64):
         super().__init__()
         self.up = 16 // patch  # path-code cells per backbone token side (patch 8: 2 x 2 per 16 x 16 token)
         self.backbone = Backbone(backbone, dim, lora_rank, lora_blocks)
@@ -228,6 +230,10 @@ class Student(nn.Module):
         self.time = nn.Linear(16 * (slots + 1), dim)  # slot times and gap length, one vector per sample
         self.blocks = nn.Sequential(*[Block(dim) for _ in range(depth)])
         self.out = nn.Sequential(LayerNorm2d(dim), nn.Conv2d(dim, dim * self.up ** 2, 1), nn.PixelShuffle(self.up))
+        self.pix = EventEncoder(6, dim, width, int(math.log2(patch)), 1)
+        nn.init.zeros_(self.pix.net[-1].weight)
+        nn.init.zeros_(self.pix.net[-1].bias)
+        self.fine = nn.Sequential(Block(dim), Block(dim))
 
     def forward(self, ctx, ctx_tau, dt):
         # ctx: frames up to I0 then from I1 on (gap frames never included); ctx_tau: their times in gap units
@@ -239,12 +245,12 @@ class Student(nn.Module):
         tok, tt = torch.cat(tok, 1), torch.cat(tt, 1)  # (B, slots, h, w, D) in time order, (B, slots)
         x = self.inp(tok.permute(0, 1, 4, 2, 3).flatten(1, 2))
         x = x + self.time(torch.cat([fourier(tt).flatten(1), fourier(dt.reshape(B).log())], -1))[..., None, None]
-        return self.out(self.blocks(x))
+        return self.fine(self.out(self.blocks(x)) + self.pix(ctx[:, T // 2 - 1:T // 2 + 1].flatten(1, 2)))
 
 
 class EventEncoder(nn.Module):
-    # teacher: real events in the gap (time-binned) + I0, I1 -> path code on the patch grid (patch = 2 ** levels px);
-    # depth blocks per level, max(2, depth) at the end (levels 4, depth 1: the v5 encoder, same layers)
+    # conv encoder to the code grid (patch = 2 ** levels px): the note writer's on the gap's real events (time-binned), the
+    # student's pixel branch on I0, I1; depth blocks per level, max(2, depth) at the end (levels 4, depth 1: the v5 encoder)
     def __init__(self, cin, z_dim, width, levels=4, depth=1):
         super().__init__()
         ch = [width, 2 * width, 4 * width, 4 * width, 4 * width][:levels + 1]
@@ -258,9 +264,22 @@ class EventEncoder(nn.Module):
         return self.net(x)
 
 
+def note_head(cin, dim, n):
+    # code grid -> the note's grid (two 2 x 2 steps: 4 x 4 code cells, 32 px at patch 8; a block on each grid) -> mean and
+    # log spread of n numbers. Last layer: weights 0, log spread -2: the note starts as N(0, 0.14^2) on both sides (no KL,
+    # little noise into the decoder, so the noise it does make pushes the writer to make the note informative)
+    head = nn.Sequential(nn.Conv2d(cin, dim, 1), Block(dim), LayerNorm2d(dim), nn.Conv2d(dim, dim, 2, stride=2), Block(dim),
+                         LayerNorm2d(dim), nn.Conv2d(dim, dim, 2, stride=2), Block(dim), LayerNorm2d(dim),
+                         nn.Conv2d(dim, 2 * n, 1))
+    nn.init.zeros_(head[-1].weight)
+    nn.init.constant_(head[-1].bias, -2.0)
+    nn.init.zeros_(head[-1].bias[:n])
+    return head
+
+
 class Decoder(nn.Module):
-    # frames + path code -> per-pixel path coefficients; every coefficient is gated by z, so z = 0 gives exactly the path
-    # with no motion (a cross-fade of the two frames) and the decoder cannot ignore the code
+    # frames + code z (the image side's F and the note) -> per-pixel path coefficients; every coefficient is gated by z, so
+    # z = 0 gives exactly the path with no motion (a cross-fade of the two frames) and the decoder cannot ignore the code
     def __init__(self, cin, z_dim, cout, width, depth):
         super().__init__()
         self.feat = UNet(cin, width, width, depth)
@@ -277,21 +296,26 @@ class EvTween(nn.Module):
     def __init__(self, width=64, depth=(4, 4, 12, 8), K=2, z_dim=64, flow_scale=64.0, gamma=2.2,
                  eps=0.01, c_init=0.25, r_init=1.0, backbone="vjepa2_1", pred_dim=512, pred_depth=8, bins=32, amp=True,
                  gammas=None, sigma_event=0.2, nu=0.1, tube="measured", measure_c=True, patch=8, enc_depth=6, lora_rank=0,
-                 lora_blocks=8, context=4):
+                 lora_blocks=8, context=4, note_dim=16):
         super().__init__()
         self.K, self.flow_scale, self.gamma, self.eps, self.amp = K, flow_scale, gamma, eps, amp
-        self.mult = max(16, 2 ** (len(depth) - 1))
+        self.mult = max(16, 4 * patch, 2 ** (len(depth) - 1))  # frames padded so the note's grid (4 code cells) fits
         assert patch in (4, 8, 16), "model.patch: 4, 8 or 16 px"
         self.patch = patch  # path code cell size (px): one z per patch x patch pixels
-        self.teacher = EventEncoder(2 * bins + 6, z_dim, width, int(math.log2(patch)), enc_depth)
+        # v9: the image side (student) gives F on the code grid; the note writer (event encoder + post, training only) and
+        # the guesser (prior, on F) give the note: note_dim numbers per 4 x 4 code cells, a KL apart. The decoder gets F
+        # and one draw of the note (the writer's in training, the guesser's at test)
+        self.teacher = EventEncoder(2 * bins, z_dim, width, int(math.log2(patch)), enc_depth)
+        self.post = note_head(2 * z_dim, z_dim, note_dim)  # events + F (no gradient into F)
+        self.prior = note_head(z_dim, z_dim, note_dim)
         # crossings come from the least-event path in the frame-noise tube; its width is measured (no learned map).
         # "scalar": times one learned factor per dataset; false: no tube
         self.tube = {True: "measured", None: False}.get(tube, tube)
         assert self.tube in (False, "measured", "scalar"), "model.tube: measured | scalar | false"
         self.measure_c = measure_c  # thresholds measured from frames + event counts instead of learned
         # outputs: flows a, b (2K each), visibility (VIS + 1), residual rate kappa (ON / OFF x rise / fall), nu (ON / OFF)
-        self.decoder = Decoder(6, z_dim, 4 * K + VIS + 1 + 6, width, depth)
-        self.student = Student(backbone, pred_dim, pred_depth, patch, lora_rank, lora_blocks, context)
+        self.decoder = Decoder(6, z_dim + note_dim, 4 * K + VIS + 1 + 6, width, depth)
+        self.student = Student(backbone, pred_dim, pred_depth, patch, lora_rank, lora_blocks, context, width)
         self.to_z = nn.Conv2d(pred_dim, z_dim, 1)
         self.to_counts = nn.Conv2d(pred_dim, 2 * bins, 1)
         # one sensor and one brightness mapping per dataset (cameras differ), picked by the dataset id of each sample
@@ -418,11 +442,23 @@ class EvTween(nn.Module):
         # what the pixels see, from the raw path L (B, T, H*W): the taut path in the tube (crossings), or L without a tube
         return taut(L, self.tube_eps(s)) if self.tube else L
 
-    def load_state_dict(self, sd, strict=False):
-        # checkpoints from before per-dataset sensors hold one value per parameter: every dataset starts from it
+    def upgrade(self, sd):
+        # older checkpoints: one sensor value -> every dataset. v8.3 -> v9: the event encoder drops its frame inputs (the
+        # last 6 channels) and the gate's weights for the note start as a fresh layer's (PyTorch's default bound). Tiny
+        # ones leave the note unused: the decoder then neither gains from it nor suffers its noise, so nothing pushes it
         own = self.state_dict()
         sd = {k: v.expand_as(own[k]).clone() if k in own and v.dim() == 0 and own[k].dim() == 1 else v for k, v in sd.items()}
-        return super().load_state_dict(sd, strict=strict)
+        w, o = sd.get("teacher.net.0.weight"), own["teacher.net.0.weight"]
+        if w is not None and w.shape[1] == o.shape[1] + 6:
+            sd["teacher.net.0.weight"] = w[:, :o.shape[1]]
+        w, o = sd.get("decoder.gate.weight"), own["decoder.gate.weight"]
+        if w is not None and w.shape[0] == o.shape[0] and w.shape[1] < o.shape[1]:
+            new = torch.empty(w.shape[0], o.shape[1] - w.shape[1], 1, 1).uniform_(-1, 1) / math.sqrt(o.shape[1])
+            sd["decoder.gate.weight"] = torch.cat([w, new.to(w)], 1)
+        return sd
+
+    def load_state_dict(self, sd, strict=False):
+        return super().load_state_dict(self.upgrade(sd), strict=strict)
 
     def frozen(self, name):
         # pretrained video backbone weights; its LoRA weights are trained and saved
@@ -451,21 +487,34 @@ class EvTween(nn.Module):
         y0, y1 = self.bright(i0, ds, cfa), self.bright(i1, ds, cfa)
         return dict(x=torch.cat([i0, i1], 1), i0=i0, i1=i1, y0=y0, y1=y1, H=H, W=W, ds=ds, cfa=cfa)
 
-    def encode(self, p, voxel, hide=None):
-        # hide (B, slices): masked-slice pass (loss.mask), those time slices of the events are set to -1 (log counts are
-        # >= 0, so the teacher tells a hidden slice from an empty one)
-        v = torch.log1p(self._pad(voxel))
-        if hide is not None:
-            v = torch.where(hide.repeat_interleave(v.shape[1] // 2 // hide.shape[1], 1).repeat(1, 2)[:, :, None, None], -1.0, v)
-        x = torch.cat([v, p["i0"], p["i1"]], 1)
-        with self._ac(x):
-            return self.teacher(x).float()
-
     def predict(self, ctx, ctx_tau, dt, head="z"):
+        # the image side: F on the code grid (head "counts": the probe's event counts)
         ctx = self._pad(ctx)
         with self._ac(ctx):
             f = self.student(ctx, ctx_tau, dt).float()
         return (self.to_z if head == "z" else self.to_counts)(f)
+
+    def _note(self, x):
+        mu, ls = x.float().chunk(2, 1)
+        return torch.cat([mu, 5 * torch.tanh(ls / 5)], 1)  # log spread within +-5
+
+    def encode(self, p, voxel, f):
+        # the note writer (training only): the gap's real events + what the image side already knows (F, no gradient into
+        # it) -> mean and log spread of the note
+        v = torch.log1p(self._pad(voxel))
+        with self._ac(v):
+            return self._note(self.post(torch.cat([self.teacher(v).float(), f.detach()], 1)))
+
+    def guess(self, f):
+        # the guesser: what the note may say, from the image side alone -> mean and log spread of the note
+        with self._ac(f):
+            return self._note(self.prior(f))
+
+    def code(self, f, m, gen=None):
+        # the decoder's input: F and one draw of the note (m: mean and log spread), brought to the code grid
+        mu, ls = m.chunk(2, 1)
+        r = mu + ls.exp() * torch.randn(mu.shape, device=mu.device, dtype=mu.dtype, generator=gen)
+        return torch.cat([f, F.interpolate(r, size=f.shape[-2:], mode="bilinear", align_corners=False)], 1)
 
     def decode(self, p, z):
         # path code -> trajectory state used by render() and the residual event rate

@@ -6,8 +6,9 @@ from data import PairDataset, collate
 from losses import event_nll
 from model import build_model
 
-# python check.py runs/teacher/last.pt [batches] [data_dir] [skip]  -> per dataset and split: diagnostics, code / path size,
-# time alignment. Default: every dataset in the checkpoint's data.sets; data_dir (holds train/, test/, ...) and skip: one dataset
+# python check.py runs/v9/last.pt [batches] [data_dir] [skip]  -> per dataset and split: diagnostics, code / path size,
+# time alignment. Default: every dataset in the checkpoint's data.sets; data_dir (holds train/, test/, ...) and skip: one dataset.
+# v9: nll = note path (real events), guess = guess path (frames only), no_note = F alone, zero = z = 0 (cross-fade)
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 ck = torch.load(sys.argv[1], map_location=dev, weights_only=False)
 cfg, D = ck["cfg"], ck["cfg"]["data"]
@@ -34,12 +35,16 @@ for name, S in sets.items():
             b = {k: v.to(dev) for k, v in b.items()}
             with torch.no_grad():
                 p = model.prepare(b["i0"], b["i1"], b["ds"], b["cfa"])
-                z = model.encode(p, b["voxel"])
+                f = model.predict(b["ctx"], b["ctx_tau"], b["dt"])
+                q = model.encode(p, b["voxel"], f)
+                z, gen = model.code(f, q), torch.Generator(dev).manual_seed(0)
                 ev = (b["ev_b"], b["ev_pix"], b["ev_tau"], b["ev_pol"])
                 nll = lambda code, e=ev: event_nll(model, model.decode(p, code), e, b["dt"], cfg["loss"]["grid"]).item()
                 s = model.decode(p, z)
-                out = dict(nll=nll(z), shuffled=nll(z.roll(1, 0)), zero=nll(torch.zeros_like(z)),
-                           z_std=z.std().item(), z_absmax=z.abs().max().item(), flow_px=s["a"].abs().mean().item(),
+                no_note = torch.cat([f, torch.zeros_like(z[:, f.shape[1]:])], 1)
+                out = dict(nll=nll(z), guess=nll(model.code(f, model.guess(f), gen)), no_note=nll(no_note),
+                           shuffled=nll(model.code(f, q.roll(1, 0), gen)), zero=nll(torch.zeros_like(z)),
+                           f_std=f.std().item(), note_std=q[:, :q.shape[1] // 2].std().item(), flow_px=s["a"].abs().mean().item(),
                            events_per_px=len(b["ev_tau"]) / b["voxel"][:, 0].numel())
                 m = 3e-3 / b["dt"][b["ev_b"]]
                 keep = (b["ev_tau"] >= m) & (b["ev_tau"] < 1 - m)  # same events for every shift

@@ -13,13 +13,11 @@ from data import AtSkip, JointBatches, JointDataset, collate, datasets
 from losses import compute, diagnostics
 from model import build_model
 
-# which parameters each stage trains (the pretrained video backbone always stays frozen, LoRA aside);
-# interp: the teacher alone (decoder, sensor and student frozen), for frame interpolation
+# which parameters each stage trains (the pretrained video backbone always stays frozen, LoRA aside). v9: one stage
+# (train) for every part; interp: the note writer alone (decoder, sensor and image side frozen), for frame interpolation
 TRAIN = {"probe": ("student.", "to_counts."),
-         "teacher": ("teacher.", "decoder.", "log_", "w_rgb"),
-         "student": ("student.", "to_z."),
-         "joint": ("teacher.", "decoder.", "student.", "to_z.", "log_", "w_rgb"),
-         "interp": ("teacher.",)}
+         "train": ("teacher.", "post.", "prior.", "decoder.", "student.", "to_z.", "log_", "w_rgb"),
+         "interp": ("teacher.", "post.")}
 
 
 def load_cfg(argv):
@@ -64,10 +62,9 @@ torch.manual_seed(T["seed"] + rank)
 torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
 
 model = build_model(cfg).to(dev)
-if T.get("init"):  # parts whose size changed (e.g. a wider student) start fresh
+if T.get("init"):  # parts whose size changed (e.g. a wider student) start fresh; a v8.3 checkpoint loads (model.upgrade)
     ck0 = torch.load(T["init"], map_location=dev, weights_only=False)
-    sd, own = ck0["model"], model.state_dict()
-    sd = {k: v.expand_as(own[k]).clone() if k in own and v.dim() == 0 and own[k].dim() == 1 else v for k, v in sd.items()}  # one sensor -> all
+    sd, own = model.upgrade(ck0["model"]), model.state_dict()
     skip = sorted({k.split(".")[0] for k, v in sd.items() if k in own and own[k].shape != v.shape})
     model.load_state_dict({k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}, strict=False)
     if rank == 0 and skip:
@@ -88,7 +85,8 @@ if os.path.exists(ckpt):
     model.load_state_dict(ck["model"], strict=False)
     opt.load_state_dict(ck["opt"])
     step = ck["step"]
-net = Step(model, cfg["loss"], stage)
+W = dict(cfg["loss"])  # loss weights; the KL weight rises from 0 over its first loss.kl_warmup steps
+net = Step(model, W, stage)
 net = DDP(net, device_ids=[torch.cuda.current_device()] if cuda else None) if ddp else net
 
 sets = datasets(D, "train", True)  # one per entry of data.sets; every batch comes from one of them
@@ -126,7 +124,7 @@ def validate(val):
         if stage == "probe":
             out = dict(probe=compute(model, batch, cfg["loss"], stage)[0].item())
         else:
-            out = diagnostics(model, batch, cfg["loss"], student=stage not in ("teacher", "interp"))
+            out = diagnostics(model, batch, cfg["loss"])
         sums = {k: sums.get(k, 0) + v for k, v in out.items()}
         n += 1
     model.train()
@@ -141,6 +139,7 @@ while step < T["steps"]:
         batch = {k: v.to(dev, non_blocking=True) for k, v in batch.items()}
         for g in opt.param_groups:
             g["lr"] = lr_at(step) * g.get("scale", 1.0)
+        W["kl"] = cfg["loss"]["kl"] * min(1.0, step / max(1, cfg["loss"]["kl_warmup"]))
         loss, terms = net(batch)
         opt.zero_grad(set_to_none=True)
         loss.backward()

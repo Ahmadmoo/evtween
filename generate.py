@@ -31,6 +31,7 @@ sim = Simulator(model, prof, int(S["max_steps"]), int(S["seed"]),
                 residual_events=bool(S.get("residual_events", True)))
 
 seq, c, parts = Sequence(args.seq), ck["cfg"]["data"]["context"], []
+gen = torch.Generator(dev).manual_seed(int(S["seed"]))
 N, ts = len(seq), seq.ts
 with torch.no_grad():
     for i in range(N - 1):
@@ -38,8 +39,8 @@ with torch.no_grad():
         ctx = torch.stack([seq.frame(q) for q in idx])[None].to(dev)
         tau = torch.tensor([(ts[q] - ts[i]) / (ts[i + 1] - ts[i]) for q in idx], device=dev)[None].float()
         p = model.prepare(ctx[:, c - 1], ctx[:, c], torch.tensor([ds], device=dev))
-        z = model.predict(ctx, tau, torch.tensor([ts[i + 1] - ts[i]], device=dev).float())
-        parts.append(sim.run(model.decode(p, z), ts[i], ts[i + 1]))
+        f = model.predict(ctx, tau, torch.tensor([ts[i + 1] - ts[i]], device=dev).float())
+        parts.append(sim.run(model.decode(p, model.code(f, model.guess(f), gen)), ts[i], ts[i + 1]))  # one draw of the guesser's note
         print(f"\r{i + 1}/{N - 1} frames, {sum(len(q['t']) for q in parts)} events", end="", flush=True)
 
 np.savez(args.out, **{k: np.concatenate([q[k] for q in parts]) for k in "txyp"})

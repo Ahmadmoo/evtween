@@ -2,17 +2,6 @@ import math
 import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
-import lejepa
-
-SIGREG = lejepa.multivariate.SlicingUnivariateTest(univariate_test=lejepa.univariate.EppsPulley(n_points=17), num_slices=256)
-
-
-def sigreg_loss(z):
-    # lejepa's statistic grows with the number of samples (x N x GPUs): rescale to 256 samples so the weight
-    # does not depend on batch, crop or GPU count
-    x = z.permute(0, 2, 3, 1).reshape(-1, z.shape[1])
-    n = len(x) * (torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1)
-    return SIGREG.to(z.device)(x) * 256 / n
 
 
 def ig_logs(x, k):
@@ -30,8 +19,8 @@ def ig_logs(x, k):
 
 MIX = 16  # how far back (in events) the likelihood looks for a pixel's last crossing (loss.mix)
 XT_BINS = 64  # time bins of the x-t / y-t loss (the tau grid summed in groups)
-MASK_SLICES = 8  # loss.mask: the gap cut into 8 time slices (8 x-t bins, data.bins / 8 teacher bins each)
 PMSE_SLICES = 16  # loss.pmse: the gap cut into 16 time slices (4 x-t bins each)
+EVENT_TERMS = ("nll", "xt", "emd_time", "emd_space", "pmse")  # the event losses, on both paths
 
 
 def path_grid(model, s, steps=128):
@@ -80,7 +69,7 @@ def counts(model, s, ev, Lg, Rg):
     return m, g.view_as(m)
 
 
-def xt_loss(model, s, ev, dt, Lg, Rg, blur=(2.0, 2.0), hide=None):
+def xt_loss(model, s, ev, dt, Lg, Rg, blur=(2.0, 2.0)):
     # x-t / y-t loss: the ON / OFF events the model expects against the real events (counts), both cut into x-t slices
     # (one per row, blurred in x and t) and y-t slices (one per column, blurred in y and t), compared slice by slice with
     # the generalized KL of counts (0 when equal). The blur (px, ms) compares the curves, not single events: which pixel
@@ -88,8 +77,6 @@ def xt_loss(model, s, ev, dt, Lg, Rg, blur=(2.0, 2.0), hide=None):
     def run(Lg, Rg):
         m, g = counts(model, s, ev, Lg, Rg)
         B, _, T, H, W = m.shape
-        if hide is not None:  # masked-slice pass: the visible slices are the real counts, so only the hidden ones count
-            m = torch.where(hide.repeat_interleave(T // hide.shape[1], 1).view(B, 1, T, 1, 1), m, g)
         st = blur[1] * 1e-3 / dt * T  # time blur in bins, per sample
         px = torch.full_like(st, float(blur[0]))
         mt, gt = _blur(m, 2, st), _blur(g, 2, st)
@@ -113,17 +100,19 @@ def _w1(m, g, ax):
 
 
 def emd_loss(model, s, ev, dt, Lg, Rg):
-    # earth mover's distance between the events the model expects and the real ones, per polarity, along t (per pixel, in
-    # ms), x (per row and x-t bin, in px) and y (per column and bin, in px); per real event. Where, not how many: both are
-    # scaled to mass 1 (the counts are the likelihood's and the x-t loss's job), weighted by the real events. The
-    # likelihood pays to cover every place an event might be (a cloud); this pays for how far the events are off, so when
-    # unsure, one sharp line in the middle costs less than a cloud
+    # earth mover's distance between the events the model expects and the real ones, per polarity and real event. Where,
+    # not how many: both are scaled to mass 1 (the counts are the likelihood's and the x-t loss's job), weighted by the
+    # real events. The likelihood pays to cover every place an event might be (a cloud); this pays for how far the events
+    # are off, so when unsure, one sharp line in the middle costs less than a cloud. Time and space apart, so no error is
+    # paid in the other's unit: time = along t per pixel (ms); space = along x (per row) and y (per column) of the whole
+    # gap's counts (px), which a timing error doesn't change. Returns (time, space)
     def run(Lg, Rg):
         m, g = counts(model, s, ev, Lg, Rg)
         ms = (dt * 1e3 / m.shape[2]).view(-1, 1, 1, 1, 1)  # ms per x-t bin
-        return ((_w1(m, g, 2) * ms).sum() + _w1(m, g, 3).sum() + _w1(m, g, 4).sum()) / g.sum().clamp(min=1)
+        M, G, n = m.sum(2, keepdim=True), g.sum(2, keepdim=True), g.sum().clamp(min=1)
+        return torch.stack([(_w1(m, g, 2) * ms).sum() / n, (_w1(M, G, 3).sum() + _w1(M, G, 4).sum()) / n])
 
-    return checkpoint(run, Lg, Rg, use_reentrant=False) if torch.is_grad_enabled() else run(Lg, Rg)
+    return tuple(checkpoint(run, Lg, Rg, use_reentrant=False) if torch.is_grad_enabled() else run(Lg, Rg))
 
 
 def pmse_loss(model, s, ev, dt, Lg, Rg):
@@ -144,22 +133,6 @@ def pmse_loss(model, s, ev, dt, Lg, Rg):
         return out
 
     return checkpoint(run, Lg, Rg, use_reentrant=False) if torch.is_grad_enabled() else run(Lg, Rg)
-
-
-def mask_loss(model, p, voxel, ev, dt, w, share=None, gen=None):
-    # masked slices (v5.3's trick, through the decoder): a second teacher pass on the first share of the batch with 2-3
-    # random time slices of its events hidden; the path the decoder makes from that code must still make the hidden
-    # slices' events. Scored as the x-t loss with the visible slices set to the real counts: only the hidden slices count
-    # (the blur reaches a little across their edges). gen: a fixed draw (validation)
-    n, (lo, hi) = max(1, round(len(dt) * (w.get("mask_share", 0.25) if share is None else share))), w.get("mask_slices", (2, 3))
-    hide = torch.rand(n, MASK_SLICES, device=dt.device, generator=gen).argsort(1).argsort(1) < \
-        torch.randint(lo, hi + 1, (n, 1), device=dt.device, generator=gen)
-    q = {k: v[:n] if torch.is_tensor(v) and v.dim() else v for k, v in p.items()}
-    s = model.decode(q, model.encode(q, voxel[:n], hide))
-    Lr, Lg = path_grid(model, s, w["grid"])
-    keep = ev[0] < n
-    return xt_loss(model, s, tuple(e[keep] for e in ev), dt[:n], Lg, residual_grid(model, s, Lr, dt[:n]),
-                   w.get("xt_blur", (2.0, 2.0)), hide)
 
 
 def event_nll(model, s, ev, dt, steps=128, mix=MIX, grids=None):
@@ -301,8 +274,35 @@ def photo_loss(model, s, mid, mid_tau):
     return sum(err) / len(err)
 
 
+def kl_loss(q, p, free, npx):
+    # KL(note writer || guesser) of the note's Gaussians (mean and log spread per number), per pixel like the likelihood
+    # (with nll at weight 1 together they are the ELBO). Free bits: a number's KL, as a batch mean, costs nothing below
+    # `free` nats, so the note is not shut off early
+    (mq, lq), (mp, lp) = q.chunk(2, 1), p.chunk(2, 1)
+    kl = lp - lq + ((2 * lq).exp() + (mq - mp) ** 2) / (2 * (2 * lp).exp()) - 0.5
+    return kl.mean(0).clamp(min=free).sum() / npx
+
+
+def event_terms(model, s, ev, dt, w):
+    # the event losses of one decoded path, each where its weight is set (the likelihood always)
+    Lr, Lg = path_grid(model, s, w["grid"])
+    Rg = residual_grid(model, s, Lr, dt)
+    out = dict(nll=event_nll(model, s, ev, dt, w["grid"], w.get("mix", MIX), (Lr, Lg, Rg)))
+    if w.get("xt", 0) > 0:
+        out["xt"] = xt_loss(model, s, ev, dt, Lg, Rg, w.get("xt_blur", (2.0, 2.0)))
+    if w.get("emd_time", 0) > 0 or w.get("emd_space", 0) > 0:
+        out["emd_time"], out["emd_space"] = emd_loss(model, s, ev, dt, Lg, Rg)
+    if w.get("pmse", 0) > 0:
+        out["pmse"] = pmse_loss(model, s, ev, dt, Lg, Rg)
+    return out, (Lg, Rg)
+
+
 def compute(model, batch, w, stage):
-    # stage: probe | teacher | student | joint | interp
+    # stage: train | interp | probe. train: one stage for every part. The decoder makes the note path (F + a draw of the
+    # writer's note, from the real events) and the guess path (F + a draw of the guesser's note, frames only: what
+    # generation does); the event losses score both (the guess path at loss.guess x), the photo loss the note path, the KL
+    # keeps the two notes close. interp: the note writer alone (the rest frozen), likelihood + photo, for frame
+    # interpolation
     ev = (batch["ev_b"], batch["ev_pix"], batch["ev_tau"], batch["ev_pol"])
     if stage == "probe":
         target = torch.log1p(F.avg_pool2d(batch["voxel"], model.patch) * model.patch ** 2)
@@ -315,71 +315,45 @@ def compute(model, batch, w, stage):
             model.measure_noise(p, batch["ev_b"], batch["ev_pix"])
         if model.measure_c:
             model.measure_thresholds(p, batch["ev_b"], batch["ev_pix"], batch["ev_pol"])
-    terms = {}
-    if stage in ("teacher", "joint", "interp"):
-        z = model.encode(p, batch["voxel"])
-        s = model.decode(p, z)
-        Lr, Lg = path_grid(model, s, w["grid"])
-        Rg = residual_grid(model, s, Lr, batch["dt"])
-        terms["nll"] = event_nll(model, s, ev, batch["dt"], w["grid"], w.get("mix", MIX), (Lr, Lg, Rg))
-        if stage == "interp":  # teacher only, decoder frozen: the path also matches the hidden real frames
-            terms["photo"] = photo_loss(model, s, batch["mid"], batch["mid_tau"])
-        else:
-            terms["sigreg"] = sigreg_loss(z)
-            if w.get("xt", 0) > 0:
-                terms["xt"] = xt_loss(model, s, ev, batch["dt"], Lg, Rg, w.get("xt_blur", (2.0, 2.0)))
-            for k, f in (("emd", emd_loss), ("pmse", pmse_loss)):
-                if w.get(k, 0) > 0:
-                    terms[k] = f(model, s, ev, batch["dt"], Lg, Rg)
-            if w.get("mask", 0) > 0:
-                terms["mask"] = mask_loss(model, p, batch["voxel"], ev, batch["dt"], w)
-    if stage in ("student", "joint"):
-        zt = model.encode(p, batch["voxel"]).detach() if stage == "student" else z
-        zh = model.predict(batch["ctx"], batch["ctx_tau"], batch["dt"])
-        sh = model.decode(p, zh)
-        Lr, Lg = path_grid(model, sh, w["grid"])
-        Rg = residual_grid(model, sh, Lr, batch["dt"])
-        terms.update(jepa=F.mse_loss(zh, zt),
-                     nll_student=event_nll(model, sh, ev, batch["dt"], w["grid"], w.get("mix", MIX), (Lr, Lg, Rg)))
-        for k, f in (("emd", emd_loss), ("pmse", pmse_loss)):
-            if w.get(k, 0) > 0:
-                terms[k + "_student"] = f(model, sh, ev, batch["dt"], Lg, Rg)
-    weight = dict(w, nll_student=w["nll"], emd_student=w.get("emd", 0), pmse_student=w.get("pmse", 0))
+    f = model.predict(batch["ctx"], batch["ctx_tau"], batch["dt"])
+    q = model.encode(p, batch["voxel"], f)
+    s = model.decode(p, model.code(f, q))
+    terms = event_terms(model, s, ev, batch["dt"], w if stage == "train" else dict(grid=w["grid"], mix=w.get("mix", MIX)))[0]
+    if w.get("photo", 0) > 0:  # batches with hidden frames (skip > 0); 0 otherwise
+        terms["photo"] = photo_loss(model, s, batch["mid"], batch["mid_tau"])
+    if stage == "train":
+        g = model.guess(f)
+        terms["kl"] = kl_loss(q, g, w.get("kl_free", 0.0), p["H"] * p["W"])
+        sg = model.decode(p, model.code(f, g))
+        terms.update({k + "_guess": v for k, v in event_terms(model, sg, ev, batch["dt"], w)[0].items()})
+    weight = dict(w, **{k + "_guess": w.get("guess", 0) * w.get(k, 0) for k in EVENT_TERMS})
     return sum(weight[k] * v for k, v in terms.items()), terms
 
 
 @torch.no_grad()
-def diagnostics(model, batch, w, student=True):
-    # does the decoder use z (shuffled / zero codes must hurt), and how much can the student predict (gap)?
+def diagnostics(model, batch, w):
+    # the note path (writer, real events), the guess path (guesser, frames only: what generation does) and no note (F
+    # alone): how much the note adds (nll_no_note - nll), how much of it the guesser can say (gap = nll_guess - nll) and
+    # what it costs (kl, nats per pixel; kl_number: nats per note number). One fixed draw per validation
     ev = (batch["ev_b"], batch["ev_pix"], batch["ev_tau"], batch["ev_pol"])
     p = model.prepare(batch["i0"], batch["i1"], batch.get("ds"), batch.get("cfa"))
-    z = model.encode(p, batch["voxel"])
-    nll = lambda code: event_nll(model, model.decode(p, code), ev, batch["dt"], w["grid"], w.get("mix", MIX)).item()
-    out = dict(nll=nll(z), nll_shuffled=nll(z.roll(1, 0)), nll_zero=nll(torch.zeros_like(z)))
-    s = model.decode(p, z)
-    Lr, Lg = path_grid(model, s, w["grid"])
-    Rg = residual_grid(model, s, Lr, batch["dt"])
-    if w.get("xt", 0) > 0:
-        out["xt"] = xt_loss(model, s, ev, batch["dt"], Lg, Rg, w.get("xt_blur", (2.0, 2.0))).item()
-    dL, C = Lg[:, 1:] - Lg[:, :-1], model.sensor(s["ds"])[0]
-    cross = (F.relu(dL).sum((1, 2)) / C[:, 0] + F.relu(-dL).sum((1, 2)) / C[:, 1]).sum()
-    out["res_share"] = (Rg.sum() / (cross + Rg.sum())).item()  # share of the expected events that are slope or background
-    for k, f in (("emd", emd_loss), ("pmse", pmse_loss)):
-        if w.get(k, 0) > 0:
-            out[k] = f(model, s, ev, batch["dt"], Lg, Rg).item()
-    if batch["mid"].shape[1]:
-        out["photo"] = photo_loss(model, s, batch["mid"], batch["mid_tau"]).item()
-    if w.get("mask", 0) > 0:  # masked-slice guess on every sample, the same hidden slices at every validation
-        gen = torch.Generator(batch["dt"].device).manual_seed(0)
-        out["mask"] = mask_loss(model, p, batch["voxel"], ev, batch["dt"], w, 1.0, gen).item()
-    if student:
-        zh = model.predict(batch["ctx"], batch["ctx_tau"], batch["dt"])
-        out["nll_student"] = nll(zh)
-        out["gap"] = out["nll_student"] - out["nll"]
-        sh = model.decode(p, zh)
-        Lr, Lg = path_grid(model, sh, w["grid"])
-        Rg = residual_grid(model, sh, Lr, batch["dt"])
-        for k, f in (("emd", emd_loss), ("pmse", pmse_loss)):
-            if w.get(k, 0) > 0:
-                out[k + "_student"] = f(model, sh, ev, batch["dt"], Lg, Rg).item()
+    f = model.predict(batch["ctx"], batch["ctx_tau"], batch["dt"])
+    q, g = model.encode(p, batch["voxel"], f), model.guess(f)
+    gen = torch.Generator(f.device).manual_seed(0)
+    out = {}
+    for name, m in (("", q), ("_guess", g)):
+        s = model.decode(p, model.code(f, m, gen))
+        terms, (Lg, Rg) = event_terms(model, s, ev, batch["dt"], w)
+        out.update({k + name: v.item() for k, v in terms.items()})
+        if not name:
+            dL, C = Lg[:, 1:] - Lg[:, :-1], model.sensor(s["ds"])[0]
+            cross = (F.relu(dL).sum((1, 2)) / C[:, 0] + F.relu(-dL).sum((1, 2)) / C[:, 1]).sum()
+            out["res_share"] = (Rg.sum() / (cross + Rg.sum())).item()  # share of the expected events: slope or background
+            if batch["mid"].shape[1]:
+                out["photo"] = photo_loss(model, s, batch["mid"], batch["mid_tau"]).item()
+    no_note = torch.cat([f, f.new_zeros(f.shape[0], q.shape[1] // 2, *f.shape[-2:])], 1)
+    out["nll_no_note"] = event_nll(model, model.decode(p, no_note), ev, batch["dt"], w["grid"], w.get("mix", MIX)).item()
+    out["gap"] = out["nll_guess"] - out["nll"]
+    out["kl"] = kl_loss(q, g, 0.0, p["H"] * p["W"]).item()
+    out["kl_number"] = out["kl"] * p["H"] * p["W"] / q[0, :q.shape[1] // 2].numel()
     return out
