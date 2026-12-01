@@ -94,7 +94,24 @@ Evaluation region as EV-FlowNet: 256 x 256 central crop, car hood excluded outdo
 outdoor_day1 on its standard section (800 frames from 222.4 s; `--interval` to change).
 Output: `reports/optical_flow/option1_warp/mvsec/test/<time>/` (summary.csv, windows.csv, figures/).
 
-**Option 2: pretrained E-RAFT** (`option2_eraft.py`): next.
+**Option 2: pretrained E-RAFT** (`option2_eraft.py`)
+```bash
+# gate first: real events (+ one method) on outdoor_day1, a few minutes
+python benchmarks/optical_flow/option2_eraft.py mvsec --sequences outdoor_day1 --methods fracevent
+# everything: both models, all sources and sequences
+python benchmarks/optical_flow/option2_eraft.py mvsec
+```
+E-RAFT (Gehrig et al. 3DV 2021, trained on real MVSEC events) runs with its own released model, voxel-grid and
+event code: 45 Hz model on windows between APS frames (dt = 1, 5 bins), 20 Hz model on windows between
+ground-truth steps (15 bins), warm start, 256 x 256 centre crop, E-RAFT's outdoor_day1 sections. Scores per
+window: flow error against ground truth (dense; sparse at the real events' pixels; 1PE / 3PE / outliers) and
+`epe_to_real` = difference between the flow from the method's events and from the real events.
+**Gate:** on the real outdoor_day1 events the dense / sparse EPE (`gate.csv`) must be close to E-RAFT's paper,
+0.27 / 0.24 (45 Hz) and 0.47 / 0.46 (20 Hz).
+First run: E-RAFT is cloned to `~/.cache/evtween/E-RAFT` (or `$ERAFT_ROOT`) and its MVSEC checkpoints are
+downloaded there. GPU: all (sequence, source) streams of a step run as one batch; `--threads` CPU threads
+prepare the next step meanwhile.
+Output: `reports/optical_flow/option2_eraft/mvsec/test/<time>/` (summary.csv, gate.csv, windows.csv, figures/).
 
 ## Phase 2 (later)
 No-training checks on the test events (warping with ground-truth flow, pretrained E-RAFT), then EV-FlowNet
