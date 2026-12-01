@@ -71,7 +71,7 @@ Results: `benchmarks/notebook/option1_option2_watch.ipynb` (newest run of each o
 
 **Option 1: warp with ground-truth flow** (`option1_warp.py`; ground truth per window: `flow_gt.py`)
 ```bash
-python benchmarks/optical_flow/option1_warp.py mvsec                 # all windows, dt = 1 and 4 (~20-30 min)
+python benchmarks/optical_flow/option1_warp.py mvsec                 # all windows, dt = 1, 4 and 8 (~30-45 min)
 python benchmarks/optical_flow/option1_warp.py mvsec --stride 4      # every 4th window: a quick first look
 python benchmarks/optical_flow/option1_warp.py mvsec --methods evtween_v8.4_student   # one new version (+ real)
 ```
@@ -83,7 +83,13 @@ mean over windows and over the four test sequences:
 - `fwl_same_count`: every source (real included) thinned to the same number of events in each window, so a
   method is not rewarded for making more events;
 - `similarity_to_real`: correlation of the warped event image with the real one;
-- `*_vs_real`: per-window ratio to the real events.
+- `*_vs_real`: per-window ratio to the real events;
+- **`gain_share_same_count`** (main number): the sharpening gain (FWL - 1) as a share of the real events' gain,
+  per sequence (1 = as motion-consistent as the real camera, 0 = none). FWL stays near 1 on MVSEC, so ratios of
+  FWL itself hide large differences. Empty when the real gain is below 0.02 (too little motion, mostly dt = 1:
+  objects move only 1-2 px per frame, so rely on dt = 4 and 8);
+- `timing.csv`: share of each source's events per tenth of the frame interval, distinct timestamps per event.
+`--resummarize <run folder>` rebuilds summary.csv of an earlier run from its windows.csv.
 Evaluation region as EV-FlowNet: 256 x 256 central crop, car hood excluded outdoors, valid ground truth only;
 outdoor_day1 on its standard section (800 frames from 222.4 s; `--interval` to change).
 Output: `reports/optical_flow/option1_warp/mvsec/test/<time>/` (summary.csv, windows.csv, figures/).

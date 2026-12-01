@@ -12,15 +12,21 @@ sequences, and for the real events and every generated event stream in data_test
   4. same-count FWL: every source (real included) randomly thinned to the smallest event count among the
      sources in that window, then FWL again -- so a method is not favoured for simply making more events;
   5. similarity to real: correlation between the method's and the real warped image (lightly blurred), i.e.
-     whether, after motion compensation, the method's events sit on the same edges as the real ones.
+     whether, after motion compensation, the method's events sit on the same edges as the real ones;
+  6. share of the real camera's sharpening gain: (FWL - 1) of the method / (FWL - 1) of the real events, per
+     sequence (FWL stays close to 1, so ratios of FWL itself hide large differences); left empty when the real
+     gain is below 0.02, which happens when there is too little motion in the window (typically dt = 1);
+  7. timing within frame intervals: share of each source's events in each tenth of the interval between two
+     APS frames, and distinct timestamps per event (e.g. 0 when every event of a frame carries the frame time).
 Precedent: warped-event contrast with known flow was used to choose between ESIM, V2E and DVS-Voltmeter
 streams in "Learning Efficient Meshflow and Optical Flow from Event Cameras" (2025); FWL is Stoffregen et al.'s
 metric (normally applied to predicted flow; here the flow is fixed and the events vary).
 
 Output: reports/optical_flow/option1_warp/<dataset>/<split>/<time>/
   windows.csv   one row per window and source
-  summary.csv   per dt, sequence and method (and the mean over sequences): mean / std over windows, and the
-                mean per-window ratio to real (*_vs_real)
+  summary.csv   per dt, sequence and method (and the mean over sequences): mean / std over windows, the mean
+                per-window ratio to real (*_vs_real) and the share of the real sharpening gain (gain_share*)
+  timing.csv    per sequence and source: events per tenth of the frame interval, distinct timestamps
   figures/      the same sample windows for every source: APS frame, ground-truth flow, events before and
                 after warping
   config.json
@@ -28,6 +34,7 @@ Output: reports/optical_flow/option1_warp/<dataset>/<split>/<time>/
 Examples:
   python benchmarks/optical_flow/option1_warp.py mvsec
   python benchmarks/optical_flow/option1_warp.py mvsec --methods fracevent evtween_v8.4_student --stride 4
+  python benchmarks/optical_flow/option1_warp.py --resummarize reports/optical_flow/option1_warp/mvsec/test/<time>
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -48,6 +55,8 @@ import flow_gt  # noqa: E402
 PROJECT = HERE.parents[1]
 REAL = "real"
 MIN_EVENTS = 50  # fewer usable events in a window: no score for that source
+MIN_REAL_GAIN = 0.02  # real FWL - 1 below this: too little motion for a gain share
+TENTHS = [f"tenth_{i}" for i in range(1, 11)]
 
 
 # ------------------------------------------------------------------------------------------- event images
@@ -156,6 +165,11 @@ def run_sequence(job):
         return dict(sequence=seq, rows=[], note=f"no ground-truth flow file {gt_path}")
     gt = flow_gt.GroundTruth(gt_path)
     origin = frame_abs[0]
+    # event clock: exact frame times from frame_ts.npy (0 = first frame). Rebuilding them from the MVSEC
+    # clock (~1.5e9 s, float64 step ~0.24 us) would move events stamped exactly at a frame time (e.g. evis_core)
+    # into the previous window; the absolute times are only used to look up the ground truth.
+    frame_rel = np.load(source / "frame_ts.npy").astype(np.float64)
+    frame_rel = frame_rel - frame_rel[0]
     h, w = gt.shape
     region = flow_gt.region(h, w, seq, crop=cfg["crop"])
     intervals = {k: tuple(v) for k, v in cfg["intervals"].items()}
@@ -165,9 +179,22 @@ def run_sequence(job):
     all_w = [w_ for ws in wins.values() for w_ in ws]
     if not all_w:
         return dict(sequence=seq, rows=[], note="no window inside the ground truth")
-    lo, hi = min(t0 for _, t0, _ in all_w) - origin, max(t1 for _, _, t1 in all_w) - origin
+    lo = min(frame_rel[k] for k, _, _ in all_w)
+    hi = max(frame_rel[min(k + max(wins), len(frame_rel) - 1)] for k, _, _ in all_w)
     sources = [REAL] + [m for m in cfg["methods"] if m in paths]
     events = {s: load_events(paths.get(s), source, lo, hi) for s in sources}
+    timing = []
+    for s in sources:
+        t = events[s][0]
+        if not len(t):
+            continue
+        k = np.clip(np.searchsorted(frame_rel, t, side="right") - 1, 0, len(frame_rel) - 2)
+        phase = (t - frame_rel[k]) / (frame_rel[k + 1] - frame_rel[k])
+        hist = np.histogram(phase, bins=10, range=(0, 1))[0]
+        n_unique = len(np.unique(t))
+        timing.append(dict(sequence=seq, source=s, events=len(t), unique_timestamps=n_unique,
+                           unique_per_event=n_unique / len(t),
+                           **{name: 100 * c / max(hist.sum(), 1) for name, c in zip(TENTHS, hist)}))
     rng = np.random.default_rng(window_seed(cfg["seed"], seq))
     samples = set()
     if cfg["samples"] and wins.get(1):
@@ -182,12 +209,13 @@ def run_sequence(job):
             if ok.sum() < 100:
                 continue
             u0, v0 = np.where(ok, u, 0).astype(np.float64), np.where(ok, v, 0).astype(np.float64)
+            r0, r1 = frame_rel[k], frame_rel[k + dt]
             per = {}
             for s in sources:
                 t, x, y = events[s]
-                a, b = np.searchsorted(t, [t0 - origin, t1 - origin])
+                a, b = np.searchsorted(t, [r0, r1])
                 keep = ok[y[a:b], x[a:b]]
-                per[s] = (t[a:b][keep] - (t0 - origin), x[a:b][keep], y[a:b][keep])
+                per[s] = (t[a:b][keep] - r0, x[a:b][keep], y[a:b][keep])
             counts = {s: len(per[s][0]) for s in sources}
             same_n = min(counts.values())
             imgs = {}
@@ -196,13 +224,13 @@ def run_sequence(job):
                 row = dict(sequence=seq, dt=dt, frame=k, t0=t0, t1=t1, window_ms=(t1 - t0) * 1e3,
                            source=s, events=counts[s], valid_px=int(ok.sum()), same_count_n=same_n)
                 if counts[s] >= MIN_EVENTS:
-                    un, wa = images(tt, xx, yy, u0, v0, 0.0, t1 - t0, h, w)
+                    un, wa = images(tt, xx, yy, u0, v0, 0.0, r1 - r0, h, w)
                     imgs[s] = (un, wa)
                     row["fwl"] = fwl(un, wa, region)
                     if same_n >= MIN_EVENTS:
                         sub = np.sort(np.random.default_rng(window_seed(cfg["seed"], seq, dt, k, s)).choice(
                             counts[s], size=same_n, replace=False))
-                        un2, wa2 = images(tt[sub], xx[sub], yy[sub], u0, v0, 0.0, t1 - t0, h, w)
+                        un2, wa2 = images(tt[sub], xx[sub], yy[sub], u0, v0, 0.0, r1 - r0, h, w)
                         row["fwl_same_count"] = fwl(un2, wa2, region)
                 rows.append(row)
             if REAL in imgs:
@@ -213,7 +241,7 @@ def run_sequence(job):
             if dt == 1 and k in samples and frames:
                 draw_sample(cfg["figures"], seq, k, t0, t1, frames[k], u, v, ok, region, imgs, counts,
                             {r["source"]: r for r in rows[-len(sources):]}, sources, cfg["tile_width"])
-    return dict(sequence=seq, rows=rows, seconds=round(time.monotonic() - start, 1),
+    return dict(sequence=seq, rows=rows, timing=timing, seconds=round(time.monotonic() - start, 1),
                 windows={dt: len(ws) for dt, ws in wins.items()}, ground_truth=str(gt_path))
 
 
@@ -282,6 +310,19 @@ def summarize(run_dir):
     per.columns = [f"{a}_{b}" for a, b in per.columns]
     per.insert(0, "windows", g.size())
     per = per.reset_index()
+    # sharpening gain (FWL - 1) and its share of the real camera's gain, per sequence
+    real_rows = per[per.source == REAL].set_index(["dt", "sequence"])
+    key = pd.MultiIndex.from_frame(per[["dt", "sequence"]])
+    derived = []
+    for base, name in (("fwl", "gain_share"), ("fwl_same_count", "gain_share_same_count")):
+        if f"{base}_mean" not in per:
+            continue
+        gain = per[f"{base}_mean"] - 1
+        ref = (real_rows[f"{base}_mean"] - 1).reindex(key).to_numpy()
+        per[f"{base}_gain_mean"] = gain
+        per[f"{name}_mean"] = np.where(ref >= MIN_REAL_GAIN, gain / np.where(ref == 0, 1, ref), np.nan)
+        derived += [f"{base}_gain", name]
+    cols = cols + derived
     # mean over sequences (each sequence weighted equally), std over sequences
     means = per.groupby(["dt", "source"], sort=False)[[f"{c}_mean" for c in cols]].agg(["mean", "std"])
     means.columns = [a if b == "mean" else a.replace("_mean", "_std") for a, b in means.columns]
@@ -295,6 +336,15 @@ def summarize(run_dir):
     return out
 
 
+def print_summary(summary):
+    import pandas as pd
+    view = summary[summary.sequence == "mean over sequences"]
+    cols = [c for c in ("gain_share_same_count_mean", "gain_share_mean", "fwl_same_count_mean", "fwl_mean",
+                        "similarity_to_real_mean", "events_vs_real_mean") if c in view]
+    with pd.option_context("display.width", 220, "display.max_columns", 30):
+        print(view.set_index(["dt", "source"])[cols].round(3).to_string())
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("dataset", nargs="?", default="mvsec")
@@ -302,7 +352,8 @@ def main(argv=None):
     p.add_argument("--methods", nargs="+", help="Default: every method folder found (real is always included)")
     p.add_argument("--sequences", nargs="+")
     p.add_argument("--events-root", help="Default: data_test_evt/<dataset>/<split>")
-    p.add_argument("--dts", nargs="+", type=int, default=[1, 4])
+    p.add_argument("--dts", nargs="+", type=int, default=[1, 4, 8],
+                   help="Window lengths in APS frames (dt = 8: more motion per window, a clearer signal)")
     p.add_argument("--stride", type=int, default=1, help="Use every n-th window (1 = all)")
     p.add_argument("--max-windows", type=int, default=0, help="At most this many windows per sequence and dt (0 = all)")
     p.add_argument("--interval", nargs="*", metavar="SEQ=START:FRAMES",
@@ -313,7 +364,14 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--workers", type=int, default=4, help="Sequences processed in parallel")
     p.add_argument("--out", help="Report folder")
+    p.add_argument("--resummarize", metavar="RUN_DIR",
+                   help="Only rebuild summary.csv of an existing run from its windows.csv (e.g. after an update)")
     args = p.parse_args(argv)
+    if args.resummarize:
+        out = Path(args.resummarize)
+        print_summary(summarize(out))
+        print(f"Report: {out} (summary.csv rebuilt)")
+        return out
 
     root = Path(args.events_root) if args.events_root else PROJECT / "data_test_evt" / args.dataset / args.split
     if not root.is_dir():
@@ -335,7 +393,7 @@ def main(argv=None):
         split=args.split, events_root=str(root), sequences=sorted(seqs), min_events=MIN_EVENTS,
         time=datetime.now().isoformat(timespec="seconds")), indent=2))
     jobs = [dict(sequence=s, paths=paths, config=cfg) for s, paths in seqs.items()]
-    rows, notes = [], []
+    rows, notes, timing = [], [], []
     if args.workers > 1 and len(jobs) > 1:
         with ProcessPoolExecutor(min(args.workers, len(jobs))) as pool:
             results = list(pool.map(run_sequence, jobs))
@@ -343,6 +401,7 @@ def main(argv=None):
         results = [run_sequence(j) for j in jobs]
     for res in results:
         rows += res["rows"]
+        timing += res.get("timing", [])
         msg = res.get("note") or f"{res['windows']} windows in {res['seconds']} s"
         notes.append(f"{res['sequence']}: {msg}")
         print(f"{res['sequence']}: {msg}", flush=True)
@@ -350,13 +409,14 @@ def main(argv=None):
         raise SystemExit("No windows scored:\n  " + "\n  ".join(notes))
     import pandas as pd
     pd.DataFrame(rows).to_csv(out / "windows.csv", index=False)
-    summary = summarize(out)
-    view = summary[summary.sequence == "mean over sequences"]
-    cols = [c for c in ("fwl_mean", "fwl_vs_real_mean", "fwl_same_count_mean", "fwl_same_count_vs_real_mean",
-                        "similarity_to_real_mean", "events_vs_real_mean") if c in view]
-    with pd.option_context("display.width", 220, "display.max_columns", 30):
-        print(view.set_index(["dt", "source"])[cols].round(3).to_string())
-    print(f"Report: {out} (summary.csv, windows.csv, figures/)")
+    if timing:
+        tdf = pd.DataFrame(timing)
+        tdf.to_csv(out / "timing.csv", index=False)
+        with pd.option_context("display.width", 220, "display.max_columns", 30):
+            print("Timing within frame intervals (% of events per tenth, mean over sequences):")
+            print(tdf.groupby("source", sort=False)[["unique_per_event", *TENTHS]].mean().round(2).to_string())
+    print_summary(summarize(out))
+    print(f"Report: {out} (summary.csv, windows.csv, timing.csv, figures/)")
     return out
 
 

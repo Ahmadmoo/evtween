@@ -68,6 +68,8 @@ def make_dataset(tmp_path, seq="indoor_flying1", n_frames=40, rate=30.0):
         tb[idx] = np.random.default_rng(int(w_)).permutation(tb[idx])
     save("bad", tb, xb, yb, pb)
     save("dense", *moving_points(np.random.default_rng(5), 300, 120000, frame_ts[-1]))
+    tf = frame_ts[np.clip(np.searchsorted(frame_ts, good[0], side="right") - 1, 0, n_frames - 1)]
+    save("framestamp", tf, *good[1:])  # every event carries the time of the frame before it (no timing)
     return root
 
 
@@ -78,7 +80,7 @@ def test_ranking_on_known_motion(tmp_path):
     s = pd.read_csv(out / "summary.csv")
     mean = s[s.sequence == "mean over sequences"].set_index(["dt", "source"])
     for dt in (1, 4):
-        real, good, bad, dense = (mean.loc[(dt, m)] for m in ("real", "good", "bad", "dense"))
+        real, good, bad, dense, fs = (mean.loc[(dt, m)] for m in ("real", "good", "bad", "dense", "framestamp"))
         floor = 1.1 if dt == 1 else 2.0                           # ~4 px of motion at dt = 1, ~16 px at dt = 4
         assert real.fwl_mean > floor and good.fwl_mean > floor    # correct timing: sharper after warping
         assert bad.fwl_mean < 0.75 * good.fwl_mean                # shuffled timing: much less
@@ -87,12 +89,27 @@ def test_ranking_on_known_motion(tmp_path):
         # with the same number of events, good and dense are alike (dense not favoured for its count)
         assert dense.fwl_same_count_mean == pytest.approx(good.fwl_same_count_mean, rel=0.15)
         assert good.fwl_vs_real_mean == pytest.approx(1, rel=0.2)
+        # share of the real sharpening gain: ~1 for correct timing, lower when timing is wrong
+        assert good.gain_share_same_count_mean == pytest.approx(1, abs=0.15)
+        assert dense.gain_share_same_count_mean == pytest.approx(1, abs=0.15)
+        assert bad.gain_share_mean < 0.5 and real.gain_share_mean == pytest.approx(1)
+    assert mean.loc[(1, "framestamp")].fwl_mean == pytest.approx(1)  # all events of a frame at one time
+    assert mean.loc[(1, "framestamp")].gain_share_mean == pytest.approx(0, abs=1e-6)
+    assert set(mean.index.get_level_values("dt")) == {1, 4, 8}
+    timing = pd.read_csv(out / "timing.csv").set_index("source")
+    assert timing.loc["framestamp", "tenth_1"] == pytest.approx(100)
+    assert timing.loc["framestamp", "unique_timestamps"] <= 40
+    assert timing.loc["real", ["tenth_1", "tenth_5", "tenth_10"]].between(7, 13).all()
     w = pd.read_csv(out / "windows.csv")
-    assert set(w.source) == {"real", "good", "bad", "dense"} and set(w.dt) == {1, 4}
+    assert set(w.source) == {"real", "good", "bad", "dense", "framestamp"} and set(w.dt) == {1, 4, 8}
     assert (w.groupby(["dt", "frame"]).same_count_n.nunique() == 1).all()
     assert len(list((out / "figures").glob("*.png"))) == 2
     cfg = json.loads((out / "config.json").read_text())
-    assert cfg["option"].startswith("Option 1") and cfg["methods"] == ["bad", "dense", "good"]
+    assert cfg["option"].startswith("Option 1") and cfg["methods"] == ["bad", "dense", "framestamp", "good"]
+    # rebuilding the summary from windows.csv gives the same table
+    before = (out / "summary.csv").read_text()
+    o1.main(["--resummarize", str(out)])
+    assert (out / "summary.csv").read_text() == before
 
 
 def test_stride_methods_and_missing_gt(tmp_path, capsys):
