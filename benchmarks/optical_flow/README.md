@@ -14,7 +14,7 @@ no-training checks run on events generated from the test sequences.
 | Simulators | v2e, evis_core, dvs_voltmeter, fracevent (its `configs/davis346.yaml`), evtween_v8.2_student; any other with `--methods` |
 | Baseline settings | public / default settings of each simulator, as in FracEvent |
 | Evtween sensor | the checkpoint has no MVSEC row; `EVTWEEN_ROW` (default `eds`) picks one of its learned rows; stated in the paper |
-| Flow network (phase 2) | EV-FlowNet-style, self-supervised (photometric + smoothness), FracEvent Table S8 settings, 3 seeds |
+| Flow network | EV-FlowNet (released design), self-supervised (photometric + smoothness), FracEvent Table S8 settings; real-event control trained here (FracEvent released no weights); 3 seeds per source in phase 2 |
 
 ## Phase 1: data and events
 One command runs every step (each step is resumable; rerun after an interruption):
@@ -121,6 +121,45 @@ Output: `reports/optical_flow/option2_eraft/mvsec/test/<time>/` (summary.csv, ga
 sources, 95 % interval from a block bootstrap over consecutive windows (neighbouring windows are correlated);
 `*` in the notebook = the interval excludes 0. Older runs: `--resummarize <run folder>` adds ci.csv.
 
-## Phase 2 (later)
-No-training checks on the test events (warping with ground-truth flow, pretrained E-RAFT), then EV-FlowNet
-training per simulator x 3 seeds plus the real-event control and a zero-flow row.
+## EV-FlowNet: FracEvent's real-event control and Option 3a
+FracEvent released only its simulator (github.com/bonaparte233/fracevent), no flow code or weights, so the
+EV-FlowNet of its optical-flow protocol is trained here (`evflownet.py`, `evflownet_data.py`,
+`train_evflownet.py`). Network and loss follow the released EV-FlowNet code (4 encoder stages, 2 residual
+blocks, 4 decoder stages with skips, flow at 4 scales = tanh x 256; Charbonnier photometric loss on the warped
+next APS frame, alpha 0.45, eps 1e-3, plus 0.5 x smoothness, batch norm); training settings are FracEvent's
+Table S8: 300k steps, batch 8, random 256 x 256 crops, horizontal flips, no rotation, random frame gaps
+{2, 4, ..., 12}, Adam 1e-5, weight decay 1e-4, x0.8 every 4 epochs, event image = ON / OFF counts + latest ON /
+OFF timestamps, APS frames in 0-255. The APS frames are always the real ones; only the events change.
+
+```bash
+# 1. smoke test (minutes): a few hundred steps, check the loss falls and the data wait stays small
+python benchmarks/optical_flow/train_evflownet.py --source real --steps 300 --out /tmp/evfn_smoke
+# 2. the real-event control (300k steps; resumes from last.pt after an interruption)
+python benchmarks/optical_flow/train_evflownet.py --source real --seed 0
+#    more seeds can share the GPU: give each process fewer data workers, e.g. --workers 5
+# 3. gate: the control on the real test events vs FracEvent's "Real MVSEC" row
+python benchmarks/optical_flow/option3a_evflownet.py mvsec --methods real
+# 4. Option 3a: the same frozen network on every method's test events, dt = 1 and 4 (then --same-count)
+python benchmarks/optical_flow/option3a_evflownet.py mvsec
+python benchmarks/optical_flow/option3a_evflownet.py mvsec --same-count
+```
+Training output: `reports/optical_flow/evflownet/mvsec/<source>/seed<k>/` (config.json, log.csv with loss,
+learning rate, samples/s and data wait, last.pt for resuming, step_<n>.pt every 50k steps, final.pt).
+The data-loader workers only cut events and load frames (`--workers`, default CPUs - 2); the GPU builds the
+event images of each batch; bf16 autocast (`--no-amp` for fp32), `--compile` for torch.compile.
+A method's `events.npz` is unpacked once to `<sequence>/npy/` next to it, so workers memory-map the streams.
+
+**Gate** (`gate.csv`): AEE at the pixels with events and valid ground truth (EV-FlowNet's protocol, car hood
+rows >= 190 of the crop left out outdoors) should come close to FracEvent's real row: dt = 1: 0.55 / 1.03 /
+1.60 / 1.48 (outdoor_day1, indoor_flying1-3; mean 1.17); dt = 4: 1.53 / 3.14 / 5.49 / 4.52 (mean 3.67).
+**Option 3a** (`option3a_evflownet.py`, options as Options 1-2: `--methods`, `--sequences`, `--dts`,
+`--same-count`, `--max-windows`, `--checkpoint`): main numbers `epe_real` (error against ground truth at the
+pixels where the REAL events fire, the same pixels for every source) and `epe_to_real` (difference from the
+flow predicted from the real events); also `epe_own` (at the source's own event pixels), outliers (> 3 px and
+> 5 %), a `zero_flow` row and confidence intervals. Output:
+`reports/optical_flow/option3a_evflownet/mvsec/test/<time>[-same-count]/`; the notebook shows it after Option 2.
+
+## Phase 2 (later): the training stage
+`train_evflownet.py --source <method>` for every simulator x 3 seeds, each scored on the real test events with
+the same protocol as the gate (`option3a_evflownet.py --methods real --checkpoint <run>/final.pt`), plus the
+real-event control and the zero-flow row: FracEvent's Table 5 for our methods.
