@@ -21,7 +21,29 @@ TEST
  video ──> image side ──> F ──> guesser draws one note ──> physics decoder ──> crossing solver + sensor ──> events (t, x, y, p)
 ```
 
-### This version (`v9`)
+### This version (`v9.1`)
+
+Built from `v9`, after its first real run (step 52k): by far the best version, with two things left, the count and the ON share.
+A check on 60 pairs showed the count is lost in the guesser, not in the decoder or the event model. With the writer's note the decoder gives 1.00–1.07× the real events; with the guesser's it gives 0.91–0.99×, lower on almost every pair (19 of 20 on EDS). The guesser's mean gives the same count as its draws: it has narrowed to an average note, and an average note decodes to a weaker stream (v8.3's average code, on a small scale). Two causes: the event losses on the guess path punish noisy draws, so its spread shrinks; and the KL is cheap (about 0.023 nats per pixel for a note that buys 0.36–0.67 in `nll`), so the writer keeps adding what the guesser cannot follow (`gap` grew from 0.13–0.22 to 0.18–0.34).
+
+| Change | v9 | v9.1 | Why |
+|---|---|---|---|
+| `loss.kl` | 1 | 5 | The writer keeps what the guesser can follow; the KL widens the guesser's spread |
+| `loss.guess` | 0.3 | 0.1 | Less push to shrink the guesser's spread to its mean |
+| `loss.look` | – | 1.0 | L1 of the whole gap's ON and OFF images, each scaled to mass 1 (ON and OFF together, so the ON share counts), blurred at 1, 2, 4 px. Where the model is unsure the L1 favours no events, so the images get clean edges and empty background; the blur makes a 1–2 px shift cheap. Computed with the earth mover's terms (`shape_loss`, one count pass), on both paths |
+
+Fine-tune from a v9 checkpoint (the KL weight rises again over `loss.kl_warmup` steps). A second run with `loss.kl=20` brackets the KL weight:
+
+```bash
+torchrun --nproc_per_node 4 train.py train.init=runs/v9/last.pt train.out=runs/v9.1
+torchrun --nproc_per_node 4 train.py train.init=runs/v9/last.pt loss.kl=20 train.out=runs/v9.1_kl20
+```
+
+Watch: guesser mean vs draws (counts and pictures should now differ between seeds), guess ÷ note counts (closer to 1), `gap` and `kl_number` (down), `look_guess` (down). The note path's `nll` rises: expected. A draw is one plausible note scored against one real stream, so judge `nll_guess` and Chamfer after the pictures and the counts.
+
+Toy check (CPU; 500 steps from the same v9 toy checkpoint, v9 settings vs v9.1 settings): `gap` 0.0069 → 0.0006 and `kl_number` 0.17 → 0.10 (skip 3); the guesser's spread a little wider (log spread −1.34 → −1.31, draw-to-draw change of the whole-gap images 2.3% → 2.7%); `nll_guess` 0.767 → 0.791 (+3%), the price of the tighter KL and the new term. The toy cannot show the count effect: there the guesser loses nothing (note path 0.91×, guess path 0.91×, guesser mean 0.91× in both runs).
+
+### `v9` (separate branch)
 
 Built from `v8.3`, for edges that came out as dots with mixed ON and OFF and holes, while the v8.3 teacher's were sharp. Two causes in the v8.3 structure:
 
@@ -412,7 +434,8 @@ Tube width, no hand-set value:
 | `pmse` | train | PMSE of a sampled stream as its expected value (block error + background variance), relative |
 | `photo` | train, interp | `L(τ)` of the note path must match the real hidden frames (batches with `skip` > 0) |
 | `kl` | train | KL(note writer ‖ guesser) per pixel, free bits below `loss.kl_free` nats per note number |
-| `nll_guess`, `xt_guess`, `emd_time_guess`, `emd_space_guess`, `pmse_guess` | train | The event losses on the guess path (`F` + a draw of the guesser's note: what generation does), at `loss.guess` × their weights |
+| `look` | train | v9.1: L1 of the whole gap's ON / OFF images, each at mass 1 (ON and OFF together), blurred at 1, 2, 4 px, per real event |
+| `nll_guess`, `xt_guess`, `emd_time_guess`, `emd_space_guess`, `look_guess`, `pmse_guess` | train | The event losses on the guess path (`F` + a draw of the guesser's note: what generation does), at `loss.guess` × their weights |
 
 ---
 
@@ -598,8 +621,9 @@ python eval_interp.py --ckpt ... --skip bsergb=3 --crop 4096      # large crop =
 | `model.measure_c` | Thresholds measured from frame change vs real ON/OFF counts per dataset (`c_init` until the first batch of a dataset) |
 | `loss.xt`, `loss.xt_blur` | Weight of the x-t / y-t loss (2.0; 0 = off) and its blur (2 px, 2 ms) |
 | `loss.photo` | Weight of the photometric loss on the note path (10) |
-| `loss.kl`, `loss.kl_free`, `loss.kl_warmup` | KL weight (1.0: with `nll` the ELBO), free nats per note number (0.1), steps for the KL weight to rise from 0 (5000) |
-| `loss.guess` | The event losses on the guess path, × their weights (0.3) |
+| `loss.kl`, `loss.kl_free`, `loss.kl_warmup` | KL weight (5.0; 1.0 = with `nll` the ELBO), free nats per note number (0.1), steps for the KL weight to rise from 0 (5000) |
+| `loss.guess` | The event losses on the guess path, × their weights (0.1) |
+| `loss.look` | v9.1: L1 of the blurred whole-gap ON / OFF images at mass 1 (1.0) |
 | `loss.emd_time`, `loss.emd_space` | Earth mover's distance along t (ms) and along x, y of the gap's counts (px) (0.02 each) |
 | `loss.mix` | How far back, in events, the likelihood looks for a pixel's last crossing (16; cost grows with it) |
 | `loss.grid` | τ steps of the likelihood path (128) |

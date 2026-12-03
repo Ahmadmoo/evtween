@@ -20,7 +20,7 @@ def ig_logs(x, k):
 MIX = 16  # how far back (in events) the likelihood looks for a pixel's last crossing (loss.mix)
 XT_BINS = 64  # time bins of the x-t / y-t loss (the tau grid summed in groups)
 PMSE_SLICES = 16  # loss.pmse: the gap cut into 16 time slices (4 x-t bins each)
-EVENT_TERMS = ("nll", "xt", "emd_time", "emd_space", "pmse")  # the event losses, on both paths
+EVENT_TERMS = ("nll", "xt", "emd_time", "emd_space", "look", "pmse")  # the event losses, on both paths
 
 
 def path_grid(model, s, steps=128):
@@ -99,18 +99,27 @@ def _w1(m, g, ax):
     return G * d
 
 
-def emd_loss(model, s, ev, dt, Lg, Rg):
-    # earth mover's distance between the events the model expects and the real ones, per polarity and real event. Where,
-    # not how many: both are scaled to mass 1 (the counts are the likelihood's and the x-t loss's job), weighted by the
-    # real events. The likelihood pays to cover every place an event might be (a cloud); this pays for how far the events
-    # are off, so when unsure, one sharp line in the middle costs less than a cloud. Time and space apart, so no error is
-    # paid in the other's unit: time = along t per pixel (ms); space = along x (per row) and y (per column) of the whole
-    # gap's counts (px), which a timing error doesn't change. Returns (time, space)
+def shape_loss(model, s, ev, dt, Lg, Rg):
+    # where the events are, not how many (the counts are the likelihood's and the x-t loss's job): the expected and the
+    # real events, each scaled to mass 1, per real event. Returns (time, space, look):
+    # - earth mover's distance, per polarity: time = along t per pixel (ms); space = along x (per row) and y (per column)
+    #   of the whole gap's counts (px), which a timing error doesn't change. The likelihood pays to cover every place an
+    #   event might be (a cloud); this pays for how far the events are off, so one sharp line in the middle costs less
+    # - look (v9.1): the whole gap's ON and OFF images (one mass for both, so the ON share counts), blurred at 1, 2, 4 px,
+    #   L1 apart (0..2 per sample). Where the model is unsure the L1 favours no events, so the images get clean edges and
+    #   empty background; the blur makes a 1-2 px shift cheap
     def run(Lg, Rg):
         m, g = counts(model, s, ev, Lg, Rg)
         ms = (dt * 1e3 / m.shape[2]).view(-1, 1, 1, 1, 1)  # ms per x-t bin
         M, G, n = m.sum(2, keepdim=True), g.sum(2, keepdim=True), g.sum().clamp(min=1)
-        return torch.stack([(_w1(m, g, 2) * ms).sum() / n, (_w1(M, G, 3).sum() + _w1(M, G, 4).sum()) / n])
+        Mn = M / M.sum((1, 3, 4), keepdim=True).clamp(min=1e-12)  # one mass per sample for ON and OFF together
+        Gn, ng = G / G.sum((1, 3, 4), keepdim=True).clamp(min=1e-12), G.sum((1, 2, 3, 4))
+        look = 0
+        for px in (1.0, 2.0, 4.0):
+            sig = torch.full_like(dt, px)
+            look = look + (_blur(_blur(Mn, 3, sig), 4, sig) - _blur(_blur(Gn, 3, sig), 4, sig)).abs().sum((1, 2, 3, 4)) / 3
+        return torch.stack([(_w1(m, g, 2) * ms).sum() / n, (_w1(M, G, 3).sum() + _w1(M, G, 4).sum()) / n,
+                            (look * ng).sum() / n])
 
     return tuple(checkpoint(run, Lg, Rg, use_reentrant=False) if torch.is_grad_enabled() else run(Lg, Rg))
 
@@ -290,8 +299,8 @@ def event_terms(model, s, ev, dt, w):
     out = dict(nll=event_nll(model, s, ev, dt, w["grid"], w.get("mix", MIX), (Lr, Lg, Rg)))
     if w.get("xt", 0) > 0:
         out["xt"] = xt_loss(model, s, ev, dt, Lg, Rg, w.get("xt_blur", (2.0, 2.0)))
-    if w.get("emd_time", 0) > 0 or w.get("emd_space", 0) > 0:
-        out["emd_time"], out["emd_space"] = emd_loss(model, s, ev, dt, Lg, Rg)
+    if w.get("emd_time", 0) > 0 or w.get("emd_space", 0) > 0 or w.get("look", 0) > 0:
+        out["emd_time"], out["emd_space"], out["look"] = shape_loss(model, s, ev, dt, Lg, Rg)
     if w.get("pmse", 0) > 0:
         out["pmse"] = pmse_loss(model, s, ev, dt, Lg, Rg)
     return out, (Lg, Rg)
