@@ -51,7 +51,7 @@ loss:
                                # real event): pays for how far events are off, not for covering every place (no clouds)
   emd_space: 0.02              # v9: the same along x and y of the whole gap's counts (px): a timing error costs nothing here
   look: 1.0                    # v9.1: L1 of the whole gap's ON / OFF images (mass 1, blurred 1, 2, 4 px): clean edges, empty
-                               # background, the ON share
+                               # background, the ON share. v9.11: on the guess path at this full weight too (not x guess)
   pmse: 1.0                    # v8.3: PMSE of a sampled stream, expected: random events cost their variance
   photo: 10.0                  # v9: the note path vs the hidden real frames (batches with skip > 0)
   kl: 5.0                      # v9: KL(note writer || guesser), per pixel (with nll at 1, the ELBO). v9.1: 5 (was 1): the
@@ -59,7 +59,7 @@ loss:
   kl_free: 0.1                 # free bits: nats per note number (batch mean) that cost nothing
   kl_warmup: 5000              # steps over which the KL weight rises from 0
   guess: 0.1                   # v9: the event losses on the guess path (frames only, what generation does), x their weights.
-                               # v9.1: 0.1 (was 0.3): less push to shrink the guesser's spread to its mean
+                               # v9.1: 0.1 (was 0.3): less push to shrink the guesser's spread to its mean. v9.11: look aside
   grid: 128                    # tau steps of the likelihood path
   mix: 16                      # how far back (in events) the likelihood looks for a pixel's last crossing
 

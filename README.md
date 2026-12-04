@@ -23,25 +23,31 @@ TEST
 
 ### This version (`v9.11`)
 
-`v9.1` with a smaller video backbone, tuned with LoRA in the one training stage together with everything else (not in a later stage).
+`v9.1` with a smaller video backbone tuned with LoRA, an image side that starts fresh, and the look loss at full weight on the output.
 
 | Change | v9.1 | v9.11 | Why |
 |---|---|---|---|
 | Backbone | V-JEPA 2.1 ViT-L/16: 305M parameters, 1024 channels, 24 blocks | V-JEPA 2.1 ViT-B/16: 87M, 768, 12. Same family (distilled from ViT-G, 384 px, patch 16, tubelet 2), loaded with the authors' code (`vjepa2_1_vit_base_384`, `vjepa2_1_vitb_dist_vitG_384.pt`) | Cheaper to run and to tune |
-| LoRA | Off (`model.lora_rank` 0): the backbone is fixed | Rank 16 on the attention (`qkv`, `proj`) of the last 8 of 12 blocks (0.59M numbers), trained from step 0 with the image-side head, decoder, note writer and guesser | The backbone's features adapt to what the event losses need, not only the head on top of them |
+| LoRA | Off (`model.lora_rank` 0): the backbone is fixed | Rank 16 on the attention (`qkv`, `proj`) of the last 8 of 12 blocks (0.59M numbers), trained from step 0 with every other part | The backbone's features adapt to what the event losses need, not only the head on top of them |
+| Image side at `train.init` | Loaded | Starts fresh (`student` with its pixel branch, `to_z`); the decoder, note writer, guesser and sensor parts load | The old head was trained on ViT-L features; the image side learns the ViT-B + LoRA features from the start |
+| `look` on the guess path | × `loss.guess`: 0.1 | Full weight: 1.0 | The guess path is the output. In v9.1 about 90% of the look loss trained the note path, and the guess path's look stayed flat on val |
+| Val log | – | `count`, `count_guess`: expected ÷ real events; `on`, `on_guess`, `on_real`: ON share (%) | The count and the ON share show in the log, not only in a separate check |
 
 - **LoRA.** `W x + B A x` with `B` starting at 0, so the backbone starts unchanged. Learning rate `train.lora_lr` × `train.lr` (5 × 2e-4 = 1e-3), no weight decay, same warm-up and schedule as the rest. Gradients reach only the 8 LoRA blocks; the first 4 store nothing. Checkpoints keep the LoRA weights, not the frozen ones.
-- **Image-side input layer** (`student.inp`) now reads 4 × 768 channels (1.2M parameters at `pred_dim` 384, was 1.6M).
-- **Starting point.** `train.init` from a `v9` or `v9.1` checkpoint (ViT-L): everything loads except the weight of `student.inp` (its size changed), which starts fresh, and LoRA, which starts as no change. The image side has to learn to read the new features, so the losses jump at the start and come back. In those first steps the backbone's gradients come through the fresh `student.inp`; `B = 0` and the 2000-step warm-up keep the early LoRA changes small.
+- **Image-side input layer** (`student.inp`) reads 4 × 768 channels (1.2M parameters at `pred_dim` 384, was 1.6M).
+- **Starting point.** With `train.init` (a `v9` or `v9.1` checkpoint) the image side starts fresh and LoRA starts as no change; every other part loads. Without `train.init` everything starts fresh. A resume (`train.out/last.pt`) loads everything, the image side too. The KL weight rises again from 0 over `loss.kl_warmup`. In the first steps the gradients into LoRA come from a random head; `B = 0` and the 2000-step warm-up keep those early changes small.
+- **`look` on the guess path** has no count in it (each image is scaled to mass 1). Like every per-draw loss on the guess path, it pushes the guesser toward one best note per scene, so draws vary less and the count may drop a little.
+- **`count`, `on`** are the expected events of the val crops (crossings, slope and background events), one fixed draw per path: close to, not the same as, the sampled counts of the eval.
 
 ```bash
-torchrun --nproc_per_node 4 train.py train.init=runs/v9/last.pt train.out=runs/v9.11
+torchrun --nproc_per_node 4 train.py train.init=runs/v9.1/last.pt train.out=runs/v9.11
 ```
 
 Checks (CPU, toy; ViT-B built from the authors' repo with random weights, since the checkpoint host isn't reachable from here):
-- 32 LoRA tensors in blocks 5–12, 589,824 numbers, in their own optimizer group (× 5, no weight decay). `B` moves off 0 from the first steps (mean |B| 0.0036 after 6 steps); none of the 158 frozen backbone tensors change.
-- The checkpoint holds the LoRA weights and no frozen backbone weights; resume and reload give back the same LoRA weights; `generate.py` and `check.py` run.
-- Warm start from a toy `v9.1` checkpoint: only the layers whose size changed start fresh, and `train.py` now names those layers (it printed only the top-level part, e.g. `student`); the only new keys are the 32 LoRA tensors.
+- LoRA: 32 tensors in blocks 5–12, 589,824 numbers, in their own optimizer group (× 5, no weight decay). `B` moves off 0 from the first steps (mean |B| 0.0036 after 6 steps); none of the 158 frozen backbone tensors change. The checkpoint holds the LoRA weights and no frozen backbone weights; resume and reload give back the same LoRA weights; DDP (2 processes), `generate.py` and `check.py` run.
+- Init from a toy `v9.1` checkpoint: the note writer, guesser and decoder load (within 2e-12 after one step at lr 1e-12); every `student.*` and `to_z` tensor differs (fresh).
+- The training loss equals the weighted sum with `look_guess` at 1.0 (3.0704), not at 0.1 (2.8560).
+- Val on the toy `v9.1` checkpoint: `count` 0.94, `count_guess` 0.94, `on` 39.3 %, `on_guess` 39.4 %, `on_real` 40.8 %.
 
 ### `v9.1` (separate branch)
 
@@ -64,6 +70,8 @@ torchrun --nproc_per_node 4 train.py train.init=runs/v9/last.pt loss.kl=20 train
 Watch: guesser mean vs draws (counts and pictures should now differ between seeds), guess ÷ note counts (closer to 1), `gap` and `kl_number` (down), `look_guess` (down). The note path's `nll` rises: expected. A draw is one plausible note scored against one real stream, so judge `nll_guess` and Chamfer after the pictures and the counts.
 
 Toy check (CPU; 500 steps from the same v9 toy checkpoint, v9 settings vs v9.1 settings): `gap` 0.0069 → 0.0006 and `kl_number` 0.17 → 0.10 (skip 3); the guesser's spread a little wider (log spread −1.34 → −1.31, draw-to-draw change of the whole-gap images 2.3% → 2.7%); `nll_guess` 0.767 → 0.791 (+3%), the price of the tighter KL and the new term. The toy cannot show the count effect: there the guesser loses nothing (note path 0.91×, guess path 0.91×, guesser mean 0.91× in both runs).
+
+Real run (fine-tune from v9, to step 10k): the KL did what it was set to do (`kl_number` 1.0–1.3 → 0.6–0.65 by step 6k), but `gap` didn't shrink: 0.23–0.42, above v9's end, with less than half of v9's note information. So the gap isn't about how much the note holds; it grows as the decoder relies more on the exact note, and only the guess path (cut to 0.1 here) trains it to work with a guessed one. `look` improved 2–4% on the note path and stayed flat on the guess path. At step 6k the guess path gave 1.02 / 1.06 / 0.98 × the real count, because the note path rose too: guess ÷ note didn't change.
 
 ### `v9` (separate branch)
 
@@ -644,8 +652,8 @@ python eval_interp.py --ckpt ... --skip bsergb=3 --crop 4096      # large crop =
 | `loss.xt`, `loss.xt_blur` | Weight of the x-t / y-t loss (2.0; 0 = off) and its blur (2 px, 2 ms) |
 | `loss.photo` | Weight of the photometric loss on the note path (10) |
 | `loss.kl`, `loss.kl_free`, `loss.kl_warmup` | KL weight (5.0; 1.0 = with `nll` the ELBO), free nats per note number (0.1), steps for the KL weight to rise from 0 (5000) |
-| `loss.guess` | The event losses on the guess path, × their weights (0.1) |
-| `loss.look` | v9.1: L1 of the blurred whole-gap ON / OFF images at mass 1 (1.0) |
+| `loss.guess` | The event losses on the guess path, × their weights (0.1); `look` aside (v9.11: full weight) |
+| `loss.look` | v9.1: L1 of the blurred whole-gap ON / OFF images at mass 1 (1.0); v9.11: at this weight on both paths |
 | `loss.emd_time`, `loss.emd_space` | Earth mover's distance along t (ms) and along x, y of the gap's counts (px) (0.02 each) |
 | `loss.mix` | How far back, in events, the likelihood looks for a pixel's last crossing (16; cost grows with it) |
 | `loss.grid` | τ steps of the likelihood path (128) |

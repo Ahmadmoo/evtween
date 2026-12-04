@@ -309,9 +309,9 @@ def event_terms(model, s, ev, dt, w):
 def compute(model, batch, w, stage):
     # stage: train | interp | probe. train: one stage for every part. The decoder makes the note path (F + a draw of the
     # writer's note, from the real events) and the guess path (F + a draw of the guesser's note, frames only: what
-    # generation does); the event losses score both (the guess path at loss.guess x), the photo loss the note path, the KL
-    # keeps the two notes close. interp: the note writer alone (the rest frozen), likelihood + photo, for frame
-    # interpolation
+    # generation does); the event losses score both (the guess path at loss.guess x, its look at full weight), the photo
+    # loss the note path, the KL keeps the two notes close. interp: the note writer alone (the rest frozen), likelihood
+    # + photo, for frame interpolation
     ev = (batch["ev_b"], batch["ev_pix"], batch["ev_tau"], batch["ev_pol"])
     if stage == "probe":
         target = torch.log1p(F.avg_pool2d(batch["voxel"], model.patch) * model.patch ** 2)
@@ -336,6 +336,7 @@ def compute(model, batch, w, stage):
         sg = model.decode(p, model.code(f, g))
         terms.update({k + "_guess": v for k, v in event_terms(model, sg, ev, batch["dt"], w)[0].items()})
     weight = dict(w, **{k + "_guess": w.get("guess", 0) * w.get(k, 0) for k in EVENT_TERMS})
+    weight["look_guess"] = w.get("look", 0)  # v9.11: the output's whole-gap images at full weight, not x loss.guess
     return sum(weight[k] * v for k, v in terms.items()), terms
 
 
@@ -343,7 +344,8 @@ def compute(model, batch, w, stage):
 def diagnostics(model, batch, w):
     # the note path (writer, real events), the guess path (guesser, frames only: what generation does) and no note (F
     # alone): how much the note adds (nll_no_note - nll), how much of it the guesser can say (gap = nll_guess - nll) and
-    # what it costs (kl, nats per pixel; kl_number: nats per note number). One fixed draw per validation
+    # what it costs (kl, nats per pixel; kl_number: nats per note number). count, on: the expected events / the real ones
+    # and the ON share (%) of each path (on_real: the real ON share). One fixed draw per validation
     ev = (batch["ev_b"], batch["ev_pix"], batch["ev_tau"], batch["ev_pol"])
     p = model.prepare(batch["i0"], batch["i1"], batch.get("ds"), batch.get("cfa"))
     f = model.predict(batch["ctx"], batch["ctx_tau"], batch["dt"])
@@ -354,7 +356,11 @@ def diagnostics(model, batch, w):
         s = model.decode(p, model.code(f, m, gen))
         terms, (Lg, Rg) = event_terms(model, s, ev, batch["dt"], w)
         out.update({k + name: v.item() for k, v in terms.items()})
+        mc, gc = counts(model, s, ev, Lg, Rg)
+        out["count" + name] = (mc.sum() / gc.sum().clamp(min=1)).item()
+        out["on" + name] = (100 * mc[:, 0].sum() / mc.sum().clamp(min=1e-12)).item()
         if not name:
+            out["on_real"] = (100 * gc[:, 0].sum() / gc.sum().clamp(min=1)).item()
             dL, C = Lg[:, 1:] - Lg[:, :-1], model.sensor(s["ds"])[0]
             cross = (F.relu(dL).sum((1, 2)) / C[:, 0] + F.relu(-dL).sum((1, 2)) / C[:, 1]).sum()
             out["res_share"] = (Rg.sum() / (cross + Rg.sum())).item()  # share of the expected events: slope or background

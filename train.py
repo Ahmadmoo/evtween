@@ -62,13 +62,16 @@ torch.manual_seed(T["seed"] + rank)
 torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
 
 model = build_model(cfg).to(dev)
-if T.get("init"):  # parts whose size changed (e.g. a wider student) start fresh; a v8.3 checkpoint loads (model.upgrade)
+if T.get("init"):  # v9.11: the image side (student, to_z) starts fresh; the other parts load, except those whose size
+    # changed (a v8.3 checkpoint loads through model.upgrade)
     ck0 = torch.load(T["init"], map_location=dev, weights_only=False)
     sd, own = model.upgrade(ck0["model"]), model.state_dict()
+    sd = {k: v for k, v in sd.items() if not k.startswith(("student.", "to_z."))}
     skip = sorted({k.rsplit(".", 1)[0] for k, v in sd.items() if k in own and own[k].shape != v.shape})
     model.load_state_dict({k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}, strict=False)
-    if rank == 0 and skip:
-        print("init: size changed, not loaded:", skip, flush=True)
+    if rank == 0:
+        print("init: image side (student, to_z) starts fresh" + (f"; size changed, not loaded: {skip}" if skip else ""),
+              flush=True)
 for n, p in model.named_parameters():
     p.requires_grad = n.startswith(TRAIN[stage]) and not model.frozen(n) and not model.fixed(n)
 params = [p for n, p in model.named_parameters() if p.requires_grad and ".lora_" not in n]
