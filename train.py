@@ -65,7 +65,7 @@ model = build_model(cfg).to(dev)
 if T.get("init"):  # parts whose size changed (e.g. a wider student) start fresh; a v8.3 checkpoint loads (model.upgrade)
     ck0 = torch.load(T["init"], map_location=dev, weights_only=False)
     sd, own = model.upgrade(ck0["model"]), model.state_dict()
-    skip = sorted({k.split(".")[0] for k, v in sd.items() if k in own and own[k].shape != v.shape})
+    skip = sorted({k.rsplit(".", 1)[0] for k, v in sd.items() if k in own and own[k].shape != v.shape})
     model.load_state_dict({k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}, strict=False)
     if rank == 0 and skip:
         print("init: size changed, not loaded:", skip, flush=True)

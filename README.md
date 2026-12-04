@@ -3,7 +3,7 @@
 Continuous-time event generation from RGB video, **learned from real events**.
 
 Frames show the endpoints of a motion; events show the path between them.
-An image side (V-JEPA 2.1 or LeVJEPA, frozen, + a conv head with a pixel branch on I0, I1) turns the frames into a code `F` on the 8×8 patch grid. What the frames cannot tell about the gap goes into a small **note**: 16 numbers per 32×32 px. In training a note writer makes it from the real events, and a guesser learns from `F` alone what the note may say, a KL apart (a conditional VAE). At test the guesser draws one note.
+An image side (V-JEPA 2.1 ViT-B, frozen except LoRA on its last 8 blocks, + a conv head with a pixel branch on I0, I1) turns the frames into a code `F` on the 8×8 patch grid. What the frames cannot tell about the gap goes into a small **note**: 16 numbers per 32×32 px. In training a note writer makes it from the real events, and a guesser learns from `F` alone what the note may say, a KL apart (a conditional VAE). At test the guesser draws one note.
 A physics decoder turns `F` and the note into a log-intensity trajectory `L(u, τ)` (the frames warped along learned flows and blended), and a crossing solver emits events with continuous timestamps.
 The pixels see the **least-event path** inside a tube around `L` as wide as the measured frame noise, so noise in the frames makes no crossings.
 **Residual events** come on top at a learned rate per pixel and polarity: a part tied to the slope of the raw path, which fires like a pixel does (each time its running count passes a whole number), and a random background part. The thresholds and the tube width are **measured** from the data, not learned.
@@ -11,7 +11,7 @@ At test time only RGB is needed.
 
 ```
 TRAIN (one stage)
- context frames, I0, I1 ──> image side (V-JEPA 2.1 + head + pixel branch) ──> F         (per 8×8 patch)
+ context frames, I0, I1 ──> image side (V-JEPA 2.1 ViT-B + LoRA, head, pixel branch) ──> F  (per 8×8 patch)
  real events in the gap + F ──> note writer ──> note (mean, spread) ─┐            (16 numbers per 32×32 px)
  F ──> guesser ──> note (mean, spread) ──────────────────────────────┴─> KL
  F + a draw of the writer's note  ──> physics decoder ──> L(u,τ) ──> taut path + residual rate ──> likelihood, x-t / y-t,
@@ -21,7 +21,29 @@ TEST
  video ──> image side ──> F ──> guesser draws one note ──> physics decoder ──> crossing solver + sensor ──> events (t, x, y, p)
 ```
 
-### This version (`v9.1`)
+### This version (`v9.11`)
+
+`v9.1` with a smaller video backbone, tuned with LoRA in the one training stage together with everything else (not in a later stage).
+
+| Change | v9.1 | v9.11 | Why |
+|---|---|---|---|
+| Backbone | V-JEPA 2.1 ViT-L/16: 305M parameters, 1024 channels, 24 blocks | V-JEPA 2.1 ViT-B/16: 87M, 768, 12. Same family (distilled from ViT-G, 384 px, patch 16, tubelet 2), loaded with the authors' code (`vjepa2_1_vit_base_384`, `vjepa2_1_vitb_dist_vitG_384.pt`) | Cheaper to run and to tune |
+| LoRA | Off (`model.lora_rank` 0): the backbone is fixed | Rank 16 on the attention (`qkv`, `proj`) of the last 8 of 12 blocks (0.59M numbers), trained from step 0 with the image-side head, decoder, note writer and guesser | The backbone's features adapt to what the event losses need, not only the head on top of them |
+
+- **LoRA.** `W x + B A x` with `B` starting at 0, so the backbone starts unchanged. Learning rate `train.lora_lr` × `train.lr` (5 × 2e-4 = 1e-3), no weight decay, same warm-up and schedule as the rest. Gradients reach only the 8 LoRA blocks; the first 4 store nothing. Checkpoints keep the LoRA weights, not the frozen ones.
+- **Image-side input layer** (`student.inp`) now reads 4 × 768 channels (1.2M parameters at `pred_dim` 384, was 1.6M).
+- **Starting point.** `train.init` from a `v9` or `v9.1` checkpoint (ViT-L): everything loads except the weight of `student.inp` (its size changed), which starts fresh, and LoRA, which starts as no change. The image side has to learn to read the new features, so the losses jump at the start and come back. In those first steps the backbone's gradients come through the fresh `student.inp`; `B = 0` and the 2000-step warm-up keep the early LoRA changes small.
+
+```bash
+torchrun --nproc_per_node 4 train.py train.init=runs/v9/last.pt train.out=runs/v9.11
+```
+
+Checks (CPU, toy; ViT-B built from the authors' repo with random weights, since the checkpoint host isn't reachable from here):
+- 32 LoRA tensors in blocks 5–12, 589,824 numbers, in their own optimizer group (× 5, no weight decay). `B` moves off 0 from the first steps (mean |B| 0.0036 after 6 steps); none of the 158 frozen backbone tensors change.
+- The checkpoint holds the LoRA weights and no frozen backbone weights; resume and reload give back the same LoRA weights; `generate.py` and `check.py` run.
+- Warm start from a toy `v9.1` checkpoint: only the layers whose size changed start fresh, and `train.py` now names those layers (it printed only the top-level part, e.g. `student`); the only new keys are the 32 LoRA tensors.
+
+### `v9.1` (separate branch)
 
 Built from `v9`, after its first real run (step 52k): by far the best version, with two things left, the count and the ON share.
 A check on 60 pairs showed the count is lost in the guesser, not in the decoder or the event model. With the writer's note the decoder gives 1.00–1.07× the real events; with the guesser's it gives 0.91–0.99×, lower on almost every pair (19 of 20 on EDS). The guesser's mean gives the same count as its draws: it has narrowed to an average note, and an average note decodes to a weaker stream (v8.3's average code, on a small scale). Two causes: the event losses on the guess path punish noisy draws, so its spread shrinks; and the KL is cheap (about 0.023 nats per pixel for a note that buys 0.36–0.67 in `nll`), so the writer keeps adding what the guesser cannot follow (`gap` grew from 0.13–0.22 to 0.18–0.34).
@@ -414,7 +436,7 @@ Tube width, no hand-set value:
 
 | Part | What it does |
 |---|---|
-| Image side (`student`, `to_z`) | Frozen video backbone on frames before I0 and after I1 (each side encoded alone) + conv head (time slots stacked on channels, ConvNeXt blocks, real frame times and gap length), + a pixel branch (I0, I1 through a conv encoder to the code grid, 2 blocks) → `F` on the 8×8 patch grid; no position code, any image size |
+| Image side (`student`, `to_z`) | Video backbone (V-JEPA 2.1 ViT-B, frozen except LoRA on the attention of its last 8 blocks) on frames before I0 and after I1 (each side encoded alone) + conv head (time slots stacked on channels, ConvNeXt blocks, real frame times and gap length), + a pixel branch (I0, I1 through a conv encoder to the code grid, 2 blocks) → `F` on the 8×8 patch grid; no position code, any image size |
 | Note writer (`teacher`, `post`) | ConvNeXt encoder on the time-binned real events → code grid, + `F` (no gradient into it) → two 2×2 steps → mean and log spread of the note (`model.note_dim` numbers per 4×4 code cells). Training only |
 | Guesser (`prior`) | `F` → two 2×2 steps → mean and log spread of the note. At test it draws the note |
 | Decoder | UNet on I0, I1, features **gated by `z` = [`F`, the note brought to the code grid]**: every output is multiplied by a function of `z`, so `z = 0` gives exactly the path with no motion (a cross-fade), `κ = 0.01` and `ν = model.nu`, and the decoder cannot ignore the code |
@@ -460,7 +482,7 @@ Tube width, no hand-set value:
 
 | Part | Source | How |
 |---|---|---|
-| V-JEPA 2.1 ViT-L | [facebookresearch/vjepa2](https://github.com/facebookresearch/vjepa2) | `torch.hub.load(..., "vjepa2_1_vit_large_384", pretrained=False)`, then the official checkpoint (`ema_encoder`). The repo's hub file points downloads to `localhost`, so the URL is set in `model.py` |
+| V-JEPA 2.1 ViT-B | [facebookresearch/vjepa2](https://github.com/facebookresearch/vjepa2) | `torch.hub.load(..., "vjepa2_1_vit_base_384", pretrained=False)`, then the official checkpoint (`vjepa2_1_vitb_dist_vitG_384.pt`, `ema_encoder`). The repo's hub file points downloads to `localhost`, so the URL is set in `model.py` |
 | LeVJEPA ViT-L | [galilai-group/LeVJEPA-VideoMix-Large](https://huggingface.co/galilai-group/LeVJEPA-VideoMix-Large) | `AutoModel.from_pretrained(..., trust_remote_code=True)` |
 
 ---
@@ -613,7 +635,7 @@ python eval_interp.py --ckpt ... --skip bsergb=3 --crop 4096      # large crop =
 | `model.note_dim` | Note numbers per 4×4 code cells (16): the only way event information reaches the decoder in training |
 | `model.depth`, `model.width` | Decoder UNet blocks per level ([4, 4, 12, 8]) and first-level width (64) |
 | `model.pred_dim`, `model.pred_depth` | Image-side head width (384) and conv blocks (8) |
-| `model.lora_rank`, `model.lora_blocks`, `train.lora_lr` | LoRA on the video backbone's attention (V-JEPA 2.1 or LeVJEPA; 0 = off; e.g. 16), on the last N blocks (8 of 24), its learning rate × `train.lr` (5) |
+| `model.lora_rank`, `model.lora_blocks`, `train.lora_lr` | LoRA on the video backbone's attention (V-JEPA 2.1 or LeVJEPA; 0 = off; 16), on the last N blocks (8; ViT-B has 12), its learning rate × `train.lr` (5) |
 | `model.K`, `model.flow_scale` | Flow terms per frame (2) and the bound of each term (32 px) |
 | `model.tube` | `measured` (width from the frame noise), `scalar` (× one learned factor per dataset), `false` (no tube) |
 | `model.nu` | Background events / px / s at `z = 0`; the decoder scales it per pixel and polarity |
@@ -633,7 +655,7 @@ python eval_interp.py --ckpt ... --skip bsergb=3 --crop 4096      # large crop =
 
 ## 8. Status
 
-Verified here (CPU, toy data), `v9`: see the checks under "This version". Not tested: real data, GPU speed of the two decoder passes.
+Verified here (CPU, toy data), `v9.11`: see the checks under "This version", `v9.1` and `v9`. Not tested: real data, the real ViT-B weights, GPU speed and memory.
 
 Verified here (CPU, toy data), `v8`:
 - Sampler and likelihood are the same model on a moving path; the nll is lowest at the true threshold, `κ` and `ν`.
