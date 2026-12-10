@@ -53,7 +53,9 @@ cfg = load_cfg(sys.argv[1:])
 D, T, stage = cfg["data"], cfg["train"], cfg["train"]["stage"]
 ddp, cuda = "WORLD_SIZE" in os.environ, torch.cuda.is_available()
 if ddp:
-    dist.init_process_group("nccl" if cuda else "gloo")
+    # local edit (cluster): 2 h collective timeout, not NCCL's 10 min; rank 0 alone builds the val sets before the first
+    # step, which on the slow /u file system can take over 10 min while rank 1 waits (jobs 625920, 649528 died so)
+    dist.init_process_group("nccl" if cuda else "gloo", timeout=timedelta(hours=2))
     if cuda:
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
 rank = dist.get_rank() if ddp else 0
@@ -64,13 +66,18 @@ torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
 model = build_model(cfg).to(dev)
 if T.get("init"):  # v9.11: the image side (student, to_z) starts fresh; the other parts load, except those whose size
     # changed (a v8.3 checkpoint loads through model.upgrade)
+    # v9.2: train.init_skip = the parts that start fresh (v9.11: ["student.", "to_z."], the image side; v9.2's fine-tune
+    # from v9.11: [] = everything loads)
     ck0 = torch.load(T["init"], map_location=dev, weights_only=False)
     sd, own = model.upgrade(ck0["model"]), model.state_dict()
-    sd = {k: v for k, v in sd.items() if not k.startswith(("student.", "to_z."))}
+    fresh = tuple(T.get("init_skip", ["student.", "to_z."]) or ())
+    sd = {k: v for k, v in sd.items() if not (fresh and k.startswith(fresh))}
     skip = sorted({k.rsplit(".", 1)[0] for k, v in sd.items() if k in own and own[k].shape != v.shape})
     model.load_state_dict({k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}, strict=False)
     if rank == 0:
-        print("init: image side (student, to_z) starts fresh" + (f"; size changed, not loaded: {skip}" if skip else ""),
+        missing = sorted({k.rsplit(".", 1)[0] for k in own if k not in sd and not model.frozen(k)})
+        print(f"init {T['init']} (step {ck0.get('step')}): " + (f"fresh {list(fresh)}" if fresh else "every part loads")
+              + (f"; size changed, not loaded: {skip}" if skip else "") + (f"; not in the checkpoint: {missing}" if missing else ""),
               flush=True)
 for n, p in model.named_parameters():
     p.requires_grad = n.startswith(TRAIN[stage]) and not model.frozen(n) and not model.fixed(n)

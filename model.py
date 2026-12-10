@@ -555,4 +555,10 @@ def build_model(cfg):
     # one gamma per entry of data.sets (position = dataset id); older configs: one dataset
     g = cfg["model"].get("gamma", 2.2)
     gammas = [(v or {}).get("gamma", g) for v in (cfg["data"].get("sets") or {}).values()] or [g]
-    return EvTween(**cfg["model"], bins=cfg["data"]["bins"], context=cfg["data"]["context"], gammas=gammas)
+    m = EvTween(**cfg["model"], bins=cfg["data"]["bins"], context=cfg["data"]["context"], gammas=gammas)
+    # v9.2: the pixel refractory period per dataset (s), a sensor parameter for generation (physics.profile): one value for
+    # every dataset or {name: value}; 0 / absent = none (v9.11 and older)
+    r = (cfg.get("sensor") or {}).get("refractory_period_s", 0.0) or 0.0
+    names = list((cfg["data"].get("sets") or {}).keys()) or [None]
+    m.refractory = [float(r.get(k, 0.0) if isinstance(r, dict) else r) for k in names]
+    return m

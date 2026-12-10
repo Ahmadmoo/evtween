@@ -18,9 +18,13 @@ def profile(model, ds=0):
     # sigma_thres: fixed per-pixel threshold spread in log units, as in v2e (not learned, v2e's default 0.03)
     # shot_noise_rate_hz: background events / px / s at z = 0 (model.nu); the decoder's per-pixel background is scaled by
     # this over model.nu (so 0 removes it)
+    # refractory_period_s (v9.2, v2e's name): after an event a pixel fires nothing for this long (any event: crossing,
+    # slope or background; the ones inside are dropped). From the config (sensor.refractory_period_s, set per dataset from
+    # the real cameras' shortest same-pixel intervals); 0 = none
     C, k = (v[0] for v in model.sensor(torch.tensor([ds], device=model.log_c.device)))
+    R = getattr(model, "refractory", None)
     return dict(pos_thres=C[0].item(), neg_thres=C[1].item(), sigma_event=k.item() ** -0.5,
-                sigma_thres=0.03, shot_noise_rate_hz=model.nu0)
+                sigma_thres=0.03, shot_noise_rate_hz=model.nu0, refractory_period_s=float(R[ds]) if R else 0.0)
 
 
 def resolve(model, name="learned", overrides=None, ds=0):
@@ -46,13 +50,17 @@ class Simulator:
     # passes fires (no holes along edges); the background (nu, scaled by the profile's shot_noise_rate_hz / model.nu) is a
     # Poisson process. The likelihood scores slope events as Poisson with the same rate (same expected count).
     # Output "s": 0 crossing, 1 slope event, 2 background.
-    # residual_events=False leaves out slope and background events: the crossings only
+    # residual_events=False leaves out slope and background events: the crossings only.
+    # v9.2: refractory_period_s > 0: a pixel is dead for that long after each event it fires; events inside are dropped
+    # (non-paralyzable: a dropped event does not extend it), across gaps. The same as filtering the events afterwards, so
+    # it applies to saved events too (tools/refractory_full.py in evtween_v9.11)
     def __init__(self, model, profile=None, max_steps=256, seed=0, max_events=64, residual_events=True):
         self.m, self.p = model, profile or resolve(model)
         self.max_steps, self.max_events = max_steps, max_events
         self.residual_events = residual_events
         self.gen = torch.Generator().manual_seed(seed)
         self.ref = self.last = None
+        self.R, self.alive = float(self.p.get("refractory_period_s", 0.0)), None  # alive: per pixel, last kept event time
 
     def _u(self, shape):
         return torch.rand(shape, generator=self.gen, dtype=torch.float64).to(self.dev).clamp(min=1e-12)
@@ -102,7 +110,36 @@ class Simulator:
             self._cross(La, (Lb - La) / H, H, t0 + dt * i * H, dt, out, rate, bg)
         t, x, y, p, src = (torch.cat(v).cpu().numpy() for v in zip(*out)) if out else ([np.zeros(0)] * 5)
         o = np.argsort(t, kind="stable")
-        return dict(t=t[o], x=x[o].astype(np.int16), y=y[o].astype(np.int16), p=p[o].astype(np.int8), s=src[o].astype(np.int8))
+        e = dict(t=t[o], x=x[o].astype(np.int16), y=y[o].astype(np.int16), p=p[o].astype(np.int8), s=src[o].astype(np.int8))
+        return self.refractory(e, *L.shape[-2:])
+
+    def refractory(self, e, H, W):
+        # v9.2: drop the events that come less than R after the pixel's last kept event (e sorted by time; the pixels'
+        # last kept times carry over between gaps). Per pixel in time order: the k-th events of all pixels at once
+        if self.R <= 0 or len(e["t"]) == 0:
+            return e
+        if self.alive is None:
+            self.alive = np.full(H * W, -np.inf)
+        pix = e["y"].astype(np.int64) * W + e["x"].astype(np.int64)
+        o = np.argsort(pix, kind="stable")  # by pixel, each pixel's events still in time order
+        ps, ts = pix[o], e["t"][o].astype(np.float64)
+        start = np.r_[True, ps[1:] != ps[:-1]]
+        grp = np.cumsum(start) - 1
+        first = np.flatnonzero(start)
+        rank = np.arange(len(ps)) - first[grp]
+        prev = self.alive[ps[first]].copy()
+        keep = np.zeros(len(ps), bool)
+        order = np.argsort(rank, kind="stable")
+        bounds = np.searchsorted(rank[order], np.arange(rank.max() + 2))
+        for k in range(rank.max() + 1):  # each pixel at most once per k
+            i = order[bounds[k]:bounds[k + 1]]
+            ok = ts[i] - prev[grp[i]] >= self.R
+            keep[i[ok]] = True
+            prev[grp[i[ok]]] = ts[i[ok]]
+        self.alive[ps[first]] = prev
+        k = np.zeros(len(o), bool)
+        k[o] = keep
+        return {q: v[k] for q, v in e.items()}
 
     def warm(self, s, t0, t1):
         # run a gap and drop its events (e.g. the gap before the one of interest): the pixels then start in a real state

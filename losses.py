@@ -53,17 +53,37 @@ def _blur(v, ax, sig):
     return F.conv3d(v.reshape(1, B * C, *v.shape[2:]), k.view(shape), padding=tuple(pad), groups=B * C).view_as(v)
 
 
-def counts(model, s, ev, Lg, Rg):
+def refractory(model, s):
+    # v9.23: the sensor's refractory period (s) per sample (model.refractory, from sensor.refractory_period_s), or None
+    R = getattr(model, "refractory", None)
+    if not R or max(R) <= 0:
+        return None
+    return torch.tensor(R, device=s["y0"].device, dtype=torch.float32)[s["ds"]]
+
+
+def dead(model, s, m, dt):
+    # v9.23: the refractory period in the expected events. A pixel that fires is blind for R (any polarity), so of the events
+    # it would make at rate r it keeps r / (1 + r R) (non-paralyzable dead time): normal rates barely change, bursts are cut
+    # as the sampler cuts them. m: expected events per grid step, (B, 2 pol, steps, H*W); dt: gap length (s) per sample
+    R = refractory(model, s)
+    if R is None or dt is None:
+        return m
+    h = torch.as_tensor(dt, device=m.device, dtype=m.dtype).reshape(-1) / m.shape[2]  # s per grid step
+    return m / (1 + m.sum(1, keepdim=True) * (R / h).view(-1, 1, 1, 1))
+
+
+def counts(model, s, ev, Lg, Rg, dt=None):
     # the ON / OFF events the model expects (crossings of the taut path: rise / C_on, fall / C_off; slope and background
-    # events Rg) and the real ones, per x-t bin and pixel: (B, 2, T, H, W) each
+    # events Rg) and the real ones, per x-t bin and pixel: (B, 2, T, H, W) each. v9.23: with dt, through the sensor's
+    # refractory period (dead), per grid step
     b, pix, tau, pol = ev
     B, _, H, W = s["y0"].shape
     steps = Lg.shape[1] - 1
     T = XT_BINS if steps % XT_BINS == 0 else steps
     C = model.sensor(s["ds"])[0]
-    dL = (Lg[:, 1:] - Lg[:, :-1]).view(B, T, steps // T, H * W)
-    m = torch.stack([F.relu(dL).sum(2) / C[:, :1, None], F.relu(-dL).sum(2) / C[:, 1:, None]], 1)
-    m = (m + Rg.view(B, 2, T, steps // T, H * W).sum(3)).view(B, 2, T, H, W)
+    dL = Lg[:, 1:] - Lg[:, :-1]                                                   # (B, steps, H*W)
+    m = torch.stack([F.relu(dL) / C[:, :1, None], F.relu(-dL) / C[:, 1:, None]], 1) + Rg   # (B, 2, steps, H*W)
+    m = dead(model, s, m, dt).view(B, 2, T, steps // T, H * W).sum(3).view(B, 2, T, H, W)
     key = ((b * 2 + (pol < 0).long()) * T + (tau * T).long().clamp(0, T - 1)) * H * W + pix
     g = torch.zeros(B * 2 * T * H * W, device=m.device, dtype=m.dtype).index_add_(0, key, torch.ones_like(tau, dtype=m.dtype))
     return m, g.view_as(m)
@@ -75,7 +95,7 @@ def xt_loss(model, s, ev, dt, Lg, Rg, blur=(2.0, 2.0)):
     # the generalized KL of counts (0 when equal). The blur (px, ms) compares the curves, not single events: which pixel
     # fires when inside a curve is the sensor's randomness
     def run(Lg, Rg):
-        m, g = counts(model, s, ev, Lg, Rg)
+        m, g = counts(model, s, ev, Lg, Rg, dt)
         B, _, T, H, W = m.shape
         st = blur[1] * 1e-3 / dt * T  # time blur in bins, per sample
         px = torch.full_like(st, float(blur[0]))
@@ -109,7 +129,7 @@ def shape_loss(model, s, ev, dt, Lg, Rg):
     #   L1 apart (0..2 per sample). Where the model is unsure the L1 favours no events, so the images get clean edges and
     #   empty background; the blur makes a 1-2 px shift cheap
     def run(Lg, Rg):
-        m, g = counts(model, s, ev, Lg, Rg)
+        m, g = counts(model, s, ev, Lg, Rg, dt)
         ms = (dt * 1e3 / m.shape[2]).view(-1, 1, 1, 1, 1)  # ms per x-t bin
         M, G, n = m.sum(2, keepdim=True), g.sum(2, keepdim=True), g.sum().clamp(min=1)
         Mn = M / M.sum((1, 3, 4), keepdim=True).clamp(min=1e-12)  # one mass per sample for ON and OFF together
@@ -130,7 +150,7 @@ def pmse_loss(model, s, ev, dt, Lg, Rg):
     # schedule (a count off by one at most: variance ~0); background events are Poisson (variance = mean count), so random
     # events cost more than scheduled ones. Relative to the mean square of the real blocks, mean of the two block sizes
     def run(Lg, Rg):
-        m, g = counts(model, s, ev, Lg, Rg)
+        m, g = counts(model, s, ev, Lg, Rg, dt)
         B, _, T, H, W = m.shape
         n = math.gcd(PMSE_SLICES, T)
         m, g = (x.view(B, 2, n, T // n, H, W).sum(3) for x in (m, g))
@@ -272,7 +292,31 @@ def event_nll(model, s, ev, dt, steps=128, mix=MIX, grids=None):
         return torch.where(seen, ll, still)
 
     ll = checkpoint(pixel_ll, Lg, Rg, use_reentrant=False) if torch.is_grad_enabled() else pixel_ll(Lg, Rg)
-    return -(ll.sum() - Rg.sum()) / (B * H * W)
+    return -(ll.sum() - Rg.sum() + dead_windows(model, s, ev, dt, Rg)) / (B * H * W)
+
+
+def dead_windows(model, s, ev, dt, Rg):
+    # v9.23: the residual events (Poisson, both polarities) the pixels cannot fire in the refractory period after each of
+    # their real events: they leave the expected-count term of the likelihood (exact for a Poisson process with a
+    # non-paralyzable dead time). Each window ends at R, the pixel's next event or the end of the gap
+    R = refractory(model, s)
+    b, pix, tau, pol = ev
+    if R is None or dt is None or len(tau) == 0:
+        return Rg.new_zeros(())
+    B, _, steps, P = Rg.shape
+    cum = F.pad(Rg.sum(1).cumsum(1), (0, 0, 1, 0))                                # (B, steps + 1, P): residual events up to each grid point
+    nxt = torch.ones_like(tau)
+    same = (b[1:] == b[:-1]) & (pix[1:] == pix[:-1])
+    nxt[:-1] = torch.where(same, tau[1:], nxt[:-1])
+    w = (R / torch.as_tensor(dt, device=tau.device, dtype=tau.dtype).reshape(-1))[b]  # R in units of the gap
+    end = torch.minimum(tau + w, nxt).clamp(max=1.0)
+
+    def at(t):  # residual events from the gap start to t, linear inside a grid step
+        j = (t * steps).clamp(0, steps - 1e-4)
+        j0, f = j.long(), j - j.floor()
+        return cum[b, j0, pix] * (1 - f) + cum[b, j0 + 1, pix] * f
+
+    return (at(end) - at(tau)).clamp(min=0).sum()
 
 
 def photo_loss(model, s, mid, mid_tau):
@@ -337,6 +381,8 @@ def compute(model, batch, w, stage):
         terms.update({k + "_guess": v for k, v in event_terms(model, sg, ev, batch["dt"], w)[0].items()})
     weight = dict(w, **{k + "_guess": w.get("guess", 0) * w.get(k, 0) for k in EVENT_TERMS})
     weight["look_guess"] = w.get("look", 0)  # v9.11: the output's whole-gap images at full weight, not x loss.guess
+    if w.get("look_guess") is not None:  # v9.2: its own weight (loss.look_guess; v9.1's was loss.guess x loss.look = 0.1)
+        weight["look_guess"] = w["look_guess"]
     return sum(weight[k] * v for k, v in terms.items()), terms
 
 
@@ -356,7 +402,7 @@ def diagnostics(model, batch, w):
         s = model.decode(p, model.code(f, m, gen))
         terms, (Lg, Rg) = event_terms(model, s, ev, batch["dt"], w)
         out.update({k + name: v.item() for k, v in terms.items()})
-        mc, gc = counts(model, s, ev, Lg, Rg)
+        mc, gc = counts(model, s, ev, Lg, Rg, batch["dt"])
         out["count" + name] = (mc.sum() / gc.sum().clamp(min=1)).item()
         out["on" + name] = (100 * mc[:, 0].sum() / mc.sum().clamp(min=1e-12)).item()
         if not name:

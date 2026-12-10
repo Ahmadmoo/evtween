@@ -21,7 +21,40 @@ TEST
  video ──> image side ──> F ──> guesser draws one note ──> physics decoder ──> crossing solver + sensor ──> events (t, x, y, p)
 ```
 
-### This version (`v9.11`)
+### This version (`v9.23`)
+
+`v9.11` fine-tuned (from `snap_48k.pt`, every part loads, 15k steps) with the sensor's refractory period (123 µs,
+`sensor.refractory_period_s`) in **training** as well as in generation. In `v9.2`–`v9.22` it was only in the samplers, so the
+decoder never learned that the events it makes inside a pixel's dead time are lost (it undercounts once they are dropped).
+Now the training sensor has it too, with no new loss and no new model part:
+- expected counts (x-t, PMSE, look / EMD losses, validation counts): per grid step a pixel firing at rate `r` keeps
+  `r / (1 + r R)` (non-paralyzable dead time, `losses.dead`): normal rates barely change, bursts are cut as the sampler cuts them;
+- likelihood: the residual events' expected count leaves out the dead window after each real event (`losses.dead_windows`;
+  exact for the Poisson part). The crossing part is unchanged (real events almost never come within 123 µs of each other).
+
+Losses and weights as `v9.11` (look on the guess path at full weight).
+
+### `v9.2` (separate branch)
+
+`v9.11` fine-tuned, with a pixel refractory period in the sensor and the look loss on the guess path back at `v9.1`'s weight.
+Why: `v9.11`'s HQ-EVFI PMSE came almost all from one sequence (2024-02-28-14-59, first ~18 frame pairs: a dark shirt moving
+fast), where its slope events ran at ~4x the real count, in bursts no camera can fire.
+
+| Change | v9.11 | v9.2 | Why |
+|---|---|---|---|
+| Refractory period | None (since `v8`) | `sensor.refractory_period_s` 123 µs, every dataset, generation only: after any event (crossing, slope, background) a pixel fires nothing for 123 µs; events inside are dropped (non-paralyzable, carried across gaps; `physics.Simulator.refractory`, also in `tools/fast_sim.py`). `--set refractory_period_s=0` turns it off | The real cameras almost never fire a pixel twice that fast (share of same-pixel intervals below 123 µs in the train splits: HQ-EVFI ~0.03%, BS-ERGB 0.1%, EDS ~0.003%); `v9.11` did on fast dark texture (29% of its intervals under 100 µs on 2024-02-28-14-59). On `v9.11`'s saved HQ-EVFI test events: PMSE-2 0.094 → 0.051, IEI 0.170 → 0.142, Chamfer 1.360 → 1.369 |
+| Look loss on the guess path | Full weight (`loss.look`) | `loss.look_guess` 0.1 (`v9.1`'s `loss.guess` × `loss.look`) | Nothing in training holds the slope-event gain on fast dark texture: it drifted up in `v9.11`'s second half (expected events ×1.5 at 34k → ×4.4 at 48k on 2024-02-28-14-59's first pairs; normal scenes stay ×1.0–1.2), and `v9.1`'s weights brought `v9`'s down (×2.0 → ×1.3) |
+| Training | From `v9` 52k, image side fresh, 50k steps | Fine-tune from `v9.11` `snap_48k.pt`, every part loads (`train.init_skip: []`), 8k steps, peak lr 1e-4, 500 warmup, KL at full weight from the start (`loss.kl_warmup=0`) | The rest of `v9.11` is the best model so far |
+
+Tried and dropped: a cap on kappa at its training range. On training crops kappa already reaches its bound (99.9th
+percentile 26.6 of a 29.8 maximum), so a cap there would remove 0.1% of the burst's slope events (`tools/kappa_stats.py`).
+
+```bash
+sbatch train_v9.2.sbatch          # 2 H100, 8k steps from v9.11 snap_48k -> runs/v9.2 (snap_<k>k.pt kept)
+sbatch smoke_v9.2.sbatch          # A100: refractory in both samplers + a few training steps
+```
+
+### `v9.11` (separate branch)
 
 `v9.1` with a smaller video backbone tuned with LoRA, an image side that starts fresh, and the look loss at full weight on the output.
 
