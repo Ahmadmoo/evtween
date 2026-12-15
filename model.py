@@ -2,6 +2,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 # official V-JEPA 2.1 ViT-B checkpoint, distilled from ViT-G (the hub file in facebookresearch/vjepa2 points its downloads
 # to localhost). v9.11: ViT-B/16 (87M, 768 channels, 12 blocks) instead of ViT-L/16 (305M, 1024, 24)
@@ -562,3 +563,162 @@ def build_model(cfg):
     names = list((cfg["data"].get("sets") or {}).keys()) or [None]
     m.refractory = [float(r.get(k, 0.0) if isinstance(r, dict) else r) for k in names]
     return m
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# v10: continuous passage decoder on the frozen v9.23 stack (README, v10)
+
+EPS_T = 1e-6  # shortest passage segment (gap units); shorter ones are coincident knots (logged)
+ANCHORS = (0.125, 0.375, 0.625, 0.875)  # time anchors of the motion-guided samples
+
+
+def passages(raw):
+    # raw (..., 2, 4) -> per passage the signed peak A (log units) and arrival a, peak m, departure b in (0, 1), the cumulative
+    # shares of softmax(z1, z2, z3, 0) in FP32: a > 0 and b < 1, so r = 0 at both frames
+    raw = raw.float()
+    c = torch.softmax(torch.cat([raw[..., 1:], torch.zeros_like(raw[..., :1])], -1), -1).cumsum(-1)
+    return raw[..., 0], c[..., 0], c[..., 1], c[..., 2]
+
+
+def passage_r(u, A, a, m, b):
+    # r(u) = sum_k A_k phi(u; a_k, m_k, b_k), phi the asymmetric triangle (0 outside (a, b), 1 at m); u (..., K), passages
+    # (..., 2) -> (..., K)
+    u = u[..., None]
+    A, a, m, b = (q[..., None, :] for q in (A, a, m, b))
+    up = ((u - a) / (m - a).clamp(min=EPS_T)).clamp(0, 1)
+    down = ((b - u) / (b - m).clamp(min=EPS_T)).clamp(0, 1)
+    return (A * torch.minimum(up, down)).sum(-1)
+
+
+@torch.no_grad()
+def frozen_gap(model, i0, i1, ctx, ctx_tau, dt, ds, cfa, gen):
+    # the frozen v9.23 stack on a batch of gaps: renderer state s, code z (F and one draw of the prior note) and the backward
+    # flows to frame 0 / 1 at the anchors, (B, 4, 2, 2, H, W) in px (x, y)
+    p = model.prepare(i0, i1, ds, cfa)
+    f = model.predict(ctx, ctx_tau, dt)
+    z = model.code(f, model.guess(f), gen)
+    s = model.decode(p, z)
+    tau = lambda u: torch.full((i0.shape[0], 1, 1, 1), u, device=i0.device)
+    return s, z, torch.stack([torch.stack(model.flows(s, tau(u)), 1) for u in ANCHORS], 1)
+
+
+@torch.no_grad()
+def frozen_clips(model, batch, context, S, gen):
+    # every gap of a batch of clips (data.ClipDataset) through the frozen stack, B * G at once: the raw path on a uniform
+    # grid of S steps, (B, G, S + 1, H*W), and the decoder's inputs
+    fr, ts, ta = batch["frames"], batch["ts"], batch["ta"]
+    B, c, G = fr.shape[0], context, ta.shape[1] - 1
+    H, W = fr.shape[-2:]
+    dt = ta[:, 1:] - ta[:, :-1]
+    i0, i1 = fr[:, c - 1:c - 1 + G].flatten(0, 1), fr[:, c:c + G].flatten(0, 1)
+    ctx = torch.stack([fr[:, n:n + 2 * c] for n in range(G)], 1).flatten(0, 1)
+    tau = ((torch.stack([ts[:, n:n + 2 * c] for n in range(G)], 1) - ta[:, :-1, None]) / dt[..., None]).float().flatten(0, 1)
+    s, z, fl = frozen_gap(model, i0, i1, ctx, tau, dt.flatten().float(), batch["ds"].repeat_interleave(G),
+                          batch["cfa"].repeat_interleave(G, 0), gen)
+    L = base_path(model, s, torch.linspace(0, 1, S + 1).tolist())
+    return dict(L=L.view(B, G, S + 1, H * W), L5=L[:, ::S // 4], i0=i0, i1=i1, z=z, dt=dt.flatten().float(), fl=fl, s=s)
+
+
+@torch.no_grad()
+def base_path(model, s, us):
+    # the frozen renderer's raw log-brightness path at the gap times us: (B, len(us), H, W)
+    B = s["y0"].shape[0]
+    return torch.stack([model.render(s, torch.full((B,), float(u), device=s["y0"].device))[0][:, 0] for u in us], 1)
+
+
+class MotionCross(nn.Module):
+    # deformable cross-attention to the two endpoint images: per head one sample in each image at each anchor, centred where
+    # v9.23's backward flow at the token centre points, plus a learned offset (token units); weights from the query,
+    # normalized over the 2 x 4 samples of a head. Offsets and weights start at 0 (flow centres, equal weights)
+    def __init__(self, dim, heads):
+        super().__init__()
+        self.heads, self.n = heads, 2 * len(ANCHORS)
+        self.norm, self.v, self.proj = nn.LayerNorm(dim), nn.Linear(dim, dim), nn.Linear(dim, dim)
+        self.off, self.w = nn.Linear(dim, heads * self.n * 2), nn.Linear(dim, heads * self.n)
+        for lin in (self.off, self.w):
+            nn.init.zeros_(lin.weight)
+            nn.init.zeros_(lin.bias)
+
+    def forward(self, x, ctx):
+        # ctx["feat"] (B, 2, h, w, D): endpoint features; ctx["centers"] (B, h, w, 8, 2): flow centres (x, y), token units,
+        # frame 0's anchors first
+        B, h, w, D = x.shape
+        Hh, n, d = self.heads, self.n, D // self.heads
+        q = self.norm(x)
+        loc = ctx["centers"][:, :, :, None] + self.off(q).view(B, h, w, Hh, n, 2)
+        wt = self.w(q).view(B, h, w, Hh, n).softmax(-1)
+        v = self.v(ctx["feat"]).view(B, 2, h, w, Hh, d).permute(0, 1, 4, 5, 2, 3).reshape(B * 2 * Hh, d, h, w)
+        g = loc.view(B, h, w, Hh, 2, n // 2, 2).permute(0, 4, 3, 1, 2, 5, 6)
+        g = torch.stack([2 * g[..., 0] / max(w - 1, 1) - 1, 2 * g[..., 1] / max(h - 1, 1) - 1], -1)
+        smp = F.grid_sample(v, g.reshape(B * 2 * Hh, h, w * n // 2, 2).to(v.dtype), align_corners=True, padding_mode="border")
+        smp = smp.view(B, 2, Hh, d, h, w, n // 2).permute(0, 4, 5, 2, 1, 6, 3).reshape(B, h, w, Hh, n, d)
+        return self.proj((wt[..., None].to(smp.dtype) * smp).sum(-2).reshape(B, h, w, D))
+
+
+class WindowBlock(nn.Module):
+    # pre-norm block on the token grid: self-attention in window x window token windows (shifted by half a window when
+    # shift; padding is masked as keys), optional motion-guided cross-attention, MLP x4
+    def __init__(self, dim, heads, window, shift, cross):
+        super().__init__()
+        self.heads, self.win, self.shift = heads, window, window // 2 if shift else 0
+        self.n1, self.qkv, self.proj = nn.LayerNorm(dim), nn.Linear(dim, 3 * dim), nn.Linear(dim, dim)
+        self.cross = MotionCross(dim, heads) if cross else None
+        self.n2, self.mlp = nn.LayerNorm(dim), nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
+
+    def attend(self, x):
+        B, h, w, D = x.shape
+        k, s = self.win, self.shift
+        pb, pr = -(h + s) % k, -(w + s) % k
+        x = F.pad(x, (0, 0, s, pr, s, pb))
+        keep = F.pad(x.new_ones(1, h, w), (s, pr, s, pb)) > 0
+        H2, W2 = x.shape[1:3]
+        part = lambda t, c: t.reshape(t.shape[0], H2 // k, k, W2 // k, k, c).transpose(2, 3).reshape(-1, k * k, c)
+        xw, mw = part(x, D), part(keep[..., None].expand(B, -1, -1, 1), 1)[..., 0]
+        q, kk, v = self.qkv(xw).view(xw.shape[0], k * k, 3, self.heads, D // self.heads).permute(2, 0, 3, 1, 4)
+        o = F.scaled_dot_product_attention(q, kk, v, attn_mask=mw[:, None, None])
+        o = self.proj(o.transpose(1, 2).reshape(-1, k * k, D))
+        return o.view(B, H2 // k, W2 // k, k, k, D).transpose(2, 3).reshape(B, H2, W2, D)[:, s:s + h, s:s + w]
+
+    def forward(self, x, ctx):
+        x = x + self.attend(self.n1(x))
+        if self.cross is not None:
+            x = x + self.cross(x, ctx)
+        return x + self.mlp(self.n2(x))
+
+
+class PassageDecoder(nn.Module):
+    # two signed passages per sensor pixel and gap from the frozen path, the endpoint frames, the code and the flows: one
+    # spatial Transformer pass on 8 x 8 px tokens; each token gives its 64 pixels 2 x 4 values (A, z1, z2, z3). Amplitudes
+    # start near 0; the time logits start with broad supports peaking near 1/3 (passage 0) and 2/3 (passage 1)
+    def __init__(self, z_dim, width=256, heads=8, depth=4, cross=(1, 3), window=8):
+        super().__init__()
+        self.sig, self.code, self.dt = nn.Linear(256, width), nn.Linear(z_dim, width), nn.Linear(16, width)
+        self.img = nn.Conv2d(3, width, 8, stride=8)
+        self.blocks = nn.ModuleList([WindowBlock(width, heads, window, i % 2 == 1, i in cross) for i in range(depth)])
+        self.norm, self.head = nn.LayerNorm(width), nn.Linear(width, 512)
+        with torch.no_grad():
+            self.head.weight.normal_(0, 1e-3)
+            self.head.weight.view(2, 4, 64, width)[:, 1:].normal_(0, 1e-2)
+            bias = self.head.bias.view(2, 4, 64)
+            bias.zero_()
+            for k, peak in enumerate((1 / 3, 2 / 3)):  # shares 0.05 | peak - 0.05 | 0.95 - peak | 0.05
+                bias[k, 2], bias[k, 3] = math.log((peak - 0.05) / 0.05), math.log((0.95 - peak) / 0.05)
+
+    def forward(self, L5, i0, i1, z, dt, flows):
+        # L5 (B, 5, H, W): base path at u = 0, 1/4, 1/2, 3/4, 1; i0, i1 (B, 3, H, W); z (B, z_dim, >= H/8, >= W/8); dt (B,) s;
+        # flows (B, 4, 2, 2, H, W) -> raw (B, H, W, 2, 4)
+        B, _, H, W = L5.shape
+        h, w = -(-H // 8), -(-W // 8)
+        pad = lambda t: F.pad(t.flatten(0, -4), (0, 8 * w - W, 0, 8 * h - H), mode="replicate").view(*t.shape[:-2], 8 * h, 8 * w)
+        fl = F.avg_pool2d(pad(flows).flatten(0, 2), 8).view(B, 4, 2, 2, h, w)
+        gy, gx = torch.meshgrid(torch.arange(h, device=L5.device), torch.arange(w, device=L5.device), indexing="ij")
+        cen = torch.stack([gx + fl[:, :, :, 0] / 8, gy + fl[:, :, :, 1] / 8], -1).permute(0, 3, 4, 2, 1, 5).reshape(B, h, w, 8, 2)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=L5.is_cuda):
+            x = (self.sig(F.pixel_unshuffle(pad(L5[:, 1:] - L5[:, :-1]), 8).permute(0, 2, 3, 1))
+                 + self.code(z[:, :, :h, :w].permute(0, 2, 3, 1)) + self.dt(fourier(dt.float().log()))[:, None, None])
+            ctx = dict(feat=torch.stack([self.img(pad(i)) for i in (i0, i1)], 1).permute(0, 1, 3, 4, 2), centers=cen)
+            for blk in self.blocks:
+                x = checkpoint(blk, x, ctx, use_reentrant=False) if torch.is_grad_enabled() else blk(x, ctx)
+            out = self.head(self.norm(x)).float()
+        out = F.pixel_shuffle(out.permute(0, 3, 1, 2), 8)[:, :, :H, :W]
+        return out.permute(0, 2, 3, 1).reshape(B, H, W, 2, 4)

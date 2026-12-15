@@ -2,6 +2,7 @@ import glob
 import os
 import numpy as np
 import torch
+import yaml
 from PIL import Image
 
 RGB = {"r": 0, "g": 1, "b": 2}
@@ -167,3 +168,127 @@ def collate(items):
         out[k] = torch.cat([it[k] for it in items])
     out["ev_b"] = torch.cat([torch.full((len(it["ev_tau"]),), b, dtype=torch.long) for b, it in enumerate(items)])
     return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# v10: clips of one warm-up gap and four scored gaps
+
+FOCUS = (0.05, 0.07, 3.0)  # training gaps of 50-70 ms (median frame interval x stride) are drawn 3x as often
+
+
+class ClipDataset(torch.utils.data.Dataset):
+    # contiguous clips of `gaps` frame gaps at one stride (skip + 1 frames): the strided frames from context - 1 strides
+    # before the first gap to context - 1 after the last (each gap's context at its own stride), their times (s, from the
+    # clip's first frame), the clip's events in the crop with their gap and time in it (sorted by pixel, gap, time), and for
+    # validation the hidden frames of each gap. Same crop, flip and camera for the whole clip. key: (sample, skip)
+    def __init__(self, root, crop=256, skip=0, context=4, gaps=5, min_events=1500, train=True, ds=0):
+        roots = root if isinstance(root, list) else [root]
+        self.seqs = [Sequence(os.path.dirname(p)) for r in roots
+                     for p in sorted(glob.glob(os.path.join(r, "**", "frame_ts.npy"), recursive=True))]
+        self.skips = (skip, skip) if isinstance(skip, int) else (int(skip[0]), int(skip[1]))
+        g, lo = self.skips[1] + 1, self.skips[0] + 1
+        cut = [np.searchsorted(s.ev["t"], s.ts) for s in self.seqs]
+        self.index = [(k, i) for k, s in enumerate(self.seqs) for i in range((context - 1) * g, len(s) - (gaps + context - 1) * g)
+                      if cut[k][i + gaps * lo] > cut[k][i]]
+        self.dur = float(np.median(np.concatenate([np.diff(s.ts) for s in self.seqs]))) if self.seqs else 0.0
+        self.crop, self.context, self.gaps, self.min_events, self.train, self.ds = crop, context, gaps, min_events, train, ds
+
+    def __len__(self):
+        return len(self.index)
+
+    def __getitem__(self, key):
+        n, skip = key if isinstance(key, tuple) else (key, self.skips[1])
+        k, i = self.index[n]
+        s, g, c, G = self.seqs[k], skip + 1, self.context, self.gaps
+        strip = [i + q * g for q in range(1 - c, G + c)]
+        ta = s.ts[[i + q * g for q in range(G + 1)]]
+        ev = s.events(ta[0], ta[-1])
+        full = {q: s.frame(q) for q in strip}
+        H, W = full[i].shape[1:]
+        h, w = min(self.crop, H), min(self.crop, W)
+        retry = self.train and bool(torch.rand(()) >= 0.25)
+        for _ in range(10):
+            if self.train:
+                y0, x0 = int(torch.randint(H - h + 1, ())), int(torch.randint(W - w + 1, ()))
+            else:
+                y0, x0 = (H - h) // 2, (W - w) // 2
+            m = (ev["x"] >= x0) & (ev["x"] < x0 + w) & (ev["y"] >= y0) & (ev["y"] < y0 + h)
+            if m.sum() >= self.min_events or not retry:
+                break
+        flip = self.train and bool(torch.rand(()) < 0.5)
+        x = ev["x"][m].astype(np.int64) - x0
+        pix = (ev["y"][m].astype(np.int64) - y0) * w + (w - 1 - x if flip else x)
+        t = ev["t"][m]
+        gap = np.searchsorted(ta, t, side="right") - 1
+        tau = ((t - ta[gap]) / (ta[gap + 1] - ta[gap])).astype(np.float32)
+        pol = ev["p"][m].astype(np.int8)
+        o = np.lexsort((tau, gap, pix))
+        cut = lambda q: (lambda f: f.flip(-1) if flip else f)((full[q] if q in full else s.frame(q))[:, y0:y0 + h, x0:x0 + w])
+        hq = [list(range(i + j * g + 1, i + (j + 1) * g)) for j in range(G)] if skip and not self.train else []
+        return dict(frames=torch.stack([cut(q) for q in strip]), ts=torch.from_numpy(s.ts[strip] - ta[0]),
+                    ta=torch.from_numpy(ta - ta[0]), ds=torch.tensor(self.ds), cfa=cfa_block(s.cfa, y0, x0, w, flip),
+                    hid=torch.stack([torch.stack([cut(q) for q in f]) for f in hq]) if hq else torch.zeros(G, 0, 3, h, w),
+                    hid_tau=torch.tensor([[(s.ts[q] - ta[j]) / (ta[j + 1] - ta[j]) for q in f] for j, f in enumerate(hq)],
+                                         dtype=torch.float32) if hq else torch.zeros(G, 0),
+                    where=torch.tensor([k, i, y0, x0, flip, skip]),
+                    ev_pix=torch.from_numpy(pix[o]), ev_gap=torch.from_numpy(gap[o]), ev_tau=torch.from_numpy(tau[o]),
+                    ev_pol=torch.from_numpy(pol[o]))
+
+
+def clip_sets(D, split, train):
+    # one ClipDataset per entry of data.sets (ids = positions, null entries keep theirs); "val" falls back to "test"
+    out = {}
+    for d, (name, s) in enumerate(D["sets"].items()):
+        if not s:
+            continue
+        root = os.path.join(s["root"], split)
+        root = os.path.join(s["root"], "test") if split == "val" and not os.path.isdir(root) else root
+        out[name] = ClipDataset(root, D["crop"], s["skip"], D["context"], D["gaps"], D["min_events"] if train else 0, train, d)
+    return out
+
+
+class ClipBatches(torch.utils.data.Sampler):
+    # endless batches, each from one dataset (probability ~ weight) and one skip from its range, the skips whose gap
+    # (median frame interval x stride) lies in FOCUS drawn FOCUS[2] times as often
+    def __init__(self, sets, weights, batch, seed=0):
+        w = np.array([wt if len(d) else 0.0 for wt, d in zip(weights, sets)], dtype=np.float64)
+        self.sets, self.batch, self.seed, self.p = sets, batch, seed, w / w.sum()
+
+    def __iter__(self):
+        g = np.random.default_rng(self.seed)
+        while True:
+            d = int(g.choice(len(self.p), p=self.p))
+            ks = np.arange(self.sets[d].skips[0], self.sets[d].skips[1] + 1)
+            gap = (ks + 1) * self.sets[d].dur
+            wk = np.where((gap >= FOCUS[0]) & (gap <= FOCUS[1]), FOCUS[2], 1.0)
+            k = int(g.choice(ks, p=wk / wk.sum()))
+            n = g.choice(len(self.sets[d]), self.batch, replace=len(self.sets[d]) < self.batch)
+            yield [(d, int(q), k) for q in n]
+
+
+def collate_clips(items):
+    ev = ("ev_pix", "ev_gap", "ev_tau", "ev_pol")
+    out = {k: torch.stack([it[k] for it in items]) for k in items[0] if k not in ev}
+    for k in ev:
+        out[k] = torch.cat([it[k] for it in items])
+    out["ev_b"] = torch.cat([torch.full((len(it["ev_tau"]),), b, dtype=torch.long) for b, it in enumerate(items)])
+    return out
+
+
+def load_cfg(argv):
+    # config path, then dotted overrides: python train.py config.yaml train.lr=1e-4 loss.guard_s=1e-3
+    path = next((a for a in argv if a.endswith(".yaml")), "config.yaml")
+    cfg = yaml.safe_load(open(path))
+    for kv in (a for a in argv if "=" in a):
+        key, val = kv.split("=", 1)
+        *keys, last = key.split(".")
+        d = cfg
+        for k in keys:
+            d = d[k]
+        val = yaml.safe_load(val)
+        try:
+            val = float(val) if isinstance(val, str) else val
+        except ValueError:
+            pass
+        d[last] = val
+    return cfg
