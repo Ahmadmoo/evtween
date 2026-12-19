@@ -1,58 +1,47 @@
-import os
 import sys
+import numpy as np
 import torch
-from torch.utils.data import DataLoader, Subset
-from data import PairDataset, collate
-from losses import event_nll
-from model import build_model
+import yaml
+from camera import Camera, K, knots
+from data import Clips, curve
 
-# python check.py runs/v9/last.pt [batches] [data_dir] [skip]  -> per dataset and split: diagnostics, code / path size,
-# time alignment. Default: every dataset in the checkpoint's data.sets; data_dir (holds train/, test/, ...) and skip: one dataset.
-# v9: nll = note path (real events), guess = guess path (frames only), no_note = F alone, zero = z = 0 (cross-fade)
-dev = "cuda" if torch.cuda.is_available() else "cpu"
-ck = torch.load(sys.argv[1], map_location=dev, weights_only=False)
-cfg, D = ck["cfg"], ck["cfg"]["data"]
-model = build_model(cfg).to(dev).eval()
-model.load_state_dict(ck["model"], strict=False)
-nb = int(sys.argv[2]) if len(sys.argv) > 2 else 25
-if len(sys.argv) > 3:
-    sets = {os.path.basename(sys.argv[3].rstrip("/")): dict(root=sys.argv[3], skip=int(sys.argv[4]) if len(sys.argv) > 4 else 0)}
-else:  # older checkpoints: data.root is the train folder of one dataset
-    sets = {k: v for k, v in D["sets"].items() if v} if "sets" in D else {"data": dict(root=os.path.dirname(D["root"]), skip=D["skip"])}
-
-for name, S in sets.items():
-    for split in ("train", "val", "test"):
-        if not os.path.isdir(f"{S['root']}/{split}"):
-            continue
-        d = list(D["sets"]).index(name) if name in (D.get("sets") or {}) else 0  # dataset id: its sensor in the model
-        ds = PairDataset(f"{S['root']}/{split}", D["crop"], S["skip"], D["context"], D["bins"], 0, train=False, ds=d)
-        print(f"{name} {split}: {len(ds.seqs)} sequences, {len(ds)} samples, skip {S['skip']}")
-        if len(ds) == 0:
-            continue
-        ds = Subset(ds, torch.linspace(0, len(ds) - 1, nb * 8).long().tolist())  # fixed samples over all sequences, as in train.py
-        acc, shift_acc, n = {}, {}, 0
-        for b in DataLoader(ds, 8, collate_fn=collate, num_workers=4):
-            b = {k: v.to(dev) for k, v in b.items()}
-            with torch.no_grad():
-                p = model.prepare(b["i0"], b["i1"], b["ds"], b["cfa"])
-                f = model.predict(b["ctx"], b["ctx_tau"], b["dt"])
-                q = model.encode(p, b["voxel"], f)
-                z, gen = model.code(f, q), torch.Generator(dev).manual_seed(0)
-                ev = (b["ev_b"], b["ev_pix"], b["ev_tau"], b["ev_pol"])
-                nll = lambda code, e=ev: event_nll(model, model.decode(p, code), e, b["dt"], cfg["loss"]["grid"]).item()
-                s = model.decode(p, z)
-                no_note = torch.cat([f, torch.zeros_like(z[:, f.shape[1]:])], 1)
-                out = dict(nll=nll(z), guess=nll(model.code(f, model.guess(f), gen)), no_note=nll(no_note),
-                           shuffled=nll(model.code(f, q.roll(1, 0), gen)), zero=nll(torch.zeros_like(z)),
-                           f_std=f.std().item(), note_std=q[:, :q.shape[1] // 2].std().item(), flow_px=s["a"].abs().mean().item(),
-                           events_per_px=len(b["ev_tau"]) / b["voxel"][:, 0].numel())
-                m = 3e-3 / b["dt"][b["ev_b"]]
-                keep = (b["ev_tau"] >= m) & (b["ev_tau"] < 1 - m)  # same events for every shift
-                for ms in (-3, -2, -1, 0, 1, 2, 3):  # move all events in time, path at z = 0 (v8: no motion, a weak check)
-                    t = b["ev_tau"] + ms * 1e-3 / b["dt"][b["ev_b"]]
-                    e = (b["ev_b"][keep], b["ev_pix"][keep], t[keep], b["ev_pol"][keep])
-                    shift_acc[ms] = shift_acc.get(ms, 0) + nll(torch.zeros_like(z), e)
-            acc = {k: acc.get(k, 0) + v for k, v in out.items()}
-            n += 1
-        print(f"{name} {split}", " ".join(f"{k} {v / n:.3f}" for k, v in acc.items()))
-        print(f"{name} {split} nll_zero vs event shift (ms):", " ".join(f"{k:+d}:{v / n:.3f}" for k, v in shift_acc.items()))
+# python check.py config.yaml [runs]: the checks that need no network, per dataset with events and per gap length.
+#   pairs  share of real events with an opposite event at the same pixel closer than one curve step: K values lose them
+#   count  events of the formula curve through the readout / real events (runs of 12 gaps on one crop, the first 2 not counted)
+#   ON %   of those events, and of the real ones
+#   scale  1 / spread of the stored curve values: the value for model.scale
+cfg = yaml.safe_load(open(sys.argv[1]))
+runs, rng = int(sys.argv[2]) if len(sys.argv) > 2 else 8, np.random.default_rng(0)
+data = Clips(cfg["data"], "val", train=False)
+for S in data.sets:
+    if S["cam"] is None:
+        continue
+    for ms in (0, 50, 100):
+        n, sq = np.zeros((2, 2)), []
+        pairs = 0
+        for _ in range(runs):
+            s = S["seqs"][rng.integers(len(S["seqs"]))]
+            g = max(1, round(ms * 1e-3 / np.median(np.diff(s.ts))))
+            H, W = s.frame(0).shape[1:]
+            h, w = min(data.crop, H // 8 * 8), min(data.crop, W // 8 * 8)
+            i0, y0, x0 = int(rng.integers(max(1, len(s) - 12 * g))), int(rng.integers(H - h + 1)), int(rng.integers(W - w + 1))
+            cam = Camera(**S["cam"])
+            for k, i in enumerate(range(i0, min(i0 + 12 * g, len(s) - g), g)):
+                r, L0, L1 = curve(s, i, i + g, S["gamma"], S["cam"], y0, x0, h, w)
+                gen = cam.run(L0 + knots(r, (L1 - L0)[None]), s.ts[i], s.ts[i + g])
+                if k < 2:
+                    continue
+                ev = s.events(s.ts[i], s.ts[i + g])
+                m = (ev["x"] >= x0) & (ev["x"] < x0 + w) & (ev["y"] >= y0) & (ev["y"] < y0 + h)
+                pix, t, p = ev["y"][m].astype(np.int64) * W + ev["x"][m], ev["t"][m], ev["p"][m]
+                o = np.lexsort((t, pix))
+                near = (np.diff(pix[o]) == 0) & (np.diff(p[o]) != 0) & (np.diff(t[o]) < (s.ts[i + g] - s.ts[i]) / (K + 1))
+                pairs += np.count_nonzero(np.r_[near, False] | np.r_[False, near])
+                n += [[(p > 0).sum(), (p < 0).sum()], [(gen["p"] > 0).sum(), (gen["p"] < 0).sum()]]
+                sq.append(r.pow(2).mean().item())
+        dt = 1e3 * g * np.median(np.diff(s.ts))
+        print(f"{S['name']} gap {dt:.0f} ms: real events {int(n[0].sum())}, pairs {100 * pairs / max(n[0].sum(), 1):.1f}%, "
+              f"count {n[1].sum() / max(n[0].sum(), 1):.3f}, ON % {100 * n[1, 0] / max(n[1].sum(), 1):.1f} (real {100 * n[0, 0] / max(n[0].sum(), 1):.1f}), "
+              f"scale {np.mean(sq) ** -0.5:.1f}")
+train = Clips(cfg["data"], "train")
+print(f"model.scale over 64 training samples: {np.mean([train[n]['target'].pow(2).mean().item() for n in range(64)]) ** -0.5:.1f}")

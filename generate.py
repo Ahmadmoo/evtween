@@ -1,47 +1,64 @@
 import argparse
 import numpy as np
 import torch
+import torch.nn.functional as F
 import yaml
-from data import Sequence
-from model import build_model
-from physics import Simulator, resolve
+from camera import Camera, K, knots, log_light
+from data import Sequence, curve
+from model import EvTween
 
-ap = argparse.ArgumentParser(description="RGB video -> continuous-time events (student path, no events needed)")
-ap.add_argument("--ckpt", required=True)
+ap = argparse.ArgumentParser(description="video -> continuous-time events. Without --ckpt: from the formula curve of the "
+                             "sequence's own real events (the training target), the no-network baseline")
 ap.add_argument("--seq", required=True, help="folder with frames/*.png and frame_ts.npy")
+ap.add_argument("--ckpt")
+ap.add_argument("--camera", help="camera.yaml with c_on, c_off, dead (default: the checkpoint config's camera)")
+ap.add_argument("--gamma", type=float, default=2.2, help="PNG value ** gamma = linear light")
+ap.add_argument("--skip", type=int, default=0, help="frames left out between I0 and I1")
 ap.add_argument("--out", default="events.npz")
-ap.add_argument("--sensor", default=None, help="learned | clean | profile.yaml (default: the checkpoint's config)")
-ap.add_argument("--set", nargs="*", default=[], help="sensor overrides, e.g. pos_thres=0.3 shot_noise_rate_hz=x0.5")
-ap.add_argument("--save-profile", default=None, help="write the final sensor profile to this YAML file")
-ap.add_argument("--dataset", default=None, help="whose learned sensor and brightness mapping to use (a name in data.sets; default: the first)")
-args = ap.parse_args()
+ap.add_argument("--seed", type=int, default=0)
+a = ap.parse_args()
 
 dev = "cuda" if torch.cuda.is_available() else "cpu"
-ck = torch.load(args.ckpt, map_location=dev, weights_only=False)
-model = build_model(ck["cfg"]).to(dev).eval()
-model.load_state_dict(ck["model"], strict=False)
-S, names = ck["cfg"]["sensor"], [k for k, v in (ck["cfg"]["data"].get("sets") or {"data": 1}).items() if v]
-ds = list(ck["cfg"]["data"].get("sets") or {"data": 1}).index(args.dataset or names[0])
-print("dataset:", args.dataset or names[0])
-prof = resolve(model, args.sensor or S.get("profile", "learned"), dict(S.get("set") or {}, **dict(a.split("=") for a in args.set)), ds)
-print("sensor:", {k: float(f"{v:.4g}") for k, v in prof.items()})
-if args.save_profile:
-    yaml.safe_dump(prof, open(args.save_profile, "w"), sort_keys=False)
-sim = Simulator(model, prof, int(S["max_steps"]), int(S["seed"]),
-                residual_events=bool(S.get("residual_events", True)))
+seq = Sequence(a.seq)
+if a.ckpt:
+    ck = torch.load(a.ckpt, map_location=dev, weights_only=False)
+    model = EvTween(**{**ck["cfg"]["model"], "pretrained": False}).to(dev).eval()
+    model.load_state_dict(ck["ema"])
+    size, gen = ck["cfg"]["data"]["crop"], torch.Generator(dev).manual_seed(a.seed)
+cam = yaml.safe_load(open(a.camera)) if a.camera else ck["cfg"]["camera"]
+H, W = seq.frame(0).shape[1:]
 
-seq, c, parts = Sequence(args.seq), ck["cfg"]["data"]["context"], []
-gen = torch.Generator(dev).manual_seed(int(S["seed"]))
-N, ts = len(seq), seq.ts
-with torch.no_grad():
-    for i in range(N - 1):
-        idx = [min(max(q, 0), N - 1) for q in [*range(i - c + 1, i + 1), *range(i + 1, i + 1 + c)]]
-        ctx = torch.stack([seq.frame(q) for q in idx])[None].to(dev)
-        tau = torch.tensor([(ts[q] - ts[i]) / (ts[i + 1] - ts[i]) for q in idx], device=dev)[None].float()
-        p = model.prepare(ctx[:, c - 1], ctx[:, c], torch.tensor([ds], device=dev))
-        f = model.predict(ctx, tau, torch.tensor([ts[i + 1] - ts[i]], device=dev).float())
-        parts.append(sim.run(model.decode(p, model.code(f, model.guess(f), gen)), ts[i], ts[i + 1]))  # one draw of the guesser's note
-        print(f"\r{i + 1}/{N - 1} frames, {sum(len(q['t']) for q in parts)} events", end="", flush=True)
 
-np.savez(args.out, **{k: np.concatenate([q[k] for q in parts]) for k in "txyp"})
-print(f"\nsaved {args.out}")
+def sample(frames, dt):
+    # the model's curve on a full frame: tiles of the training crop size, joined at every sampler step where they overlap
+    f = F.pad(frames, (0, -W % 8, 0, -H % 8), mode="replicate")
+    Hp, Wp = f.shape[-2:]
+    th, tw = min(size, Hp), min(size, Wp)
+    boxes = [(y, x) for y in sorted({min(y, Hp - th) for y in range(0, Hp, th - 32)})
+             for x in sorted({min(x, Wp - tw) for x in range(0, Wp, tw - 32)})]
+    cut = lambda v: torch.stack([v[..., y:y + th, x:x + tw] for y, x in boxes])
+
+    def join(tiles):
+        out, n = torch.zeros(K, Hp, Wp, device=dev), torch.zeros(1, Hp, Wp, device=dev)
+        for (y, x), v in zip(boxes, tiles):
+            out[:, y:y + th, x:x + tw] += v
+            n[:, y:y + th, x:x + tw] += 1
+        return out / n
+
+    x = cut(torch.randn(K, Hp, Wp, generator=gen, device=dev))
+    return join(model.sample(model.tokens(cut(f)), torch.full((len(boxes),), dt, device=dev), x, lambda v: cut(join(v))))[:, :H, :W]
+
+
+camera, parts = Camera(**cam), []
+for i in range(0, len(seq) - a.skip - 1, a.skip + 1):
+    j = i + a.skip + 1
+    if a.ckpt:
+        L0, L1 = (log_light(seq.frame(k), a.gamma) for k in (i, j))
+        r = sample(torch.stack([seq.frame(k) for k in seq.clip(i, j)]).to(dev), float(seq.ts[j] - seq.ts[i]))
+    else:
+        r, L0, L1 = curve(seq, i, j, a.gamma, cam, 0, 0, H, W)
+    parts.append(camera.run(L0.to(dev) + knots(r.to(dev), (L1 - L0)[None].to(dev)), seq.ts[i], seq.ts[j]))
+    print(f"\r{j}/{len(seq) - 1} frames, {sum(len(q['t']) for q in parts)} events", end="", flush=True)
+
+np.savez(a.out, **{k: np.concatenate([q[k] for q in parts]) for k in "txyp"})
+print(f"\nsaved {a.out}")
