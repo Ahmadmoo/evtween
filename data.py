@@ -40,7 +40,7 @@ def cfa_block(pattern, y0, x0, w, flip):
 
 
 class PairDataset(torch.utils.data.Dataset):
-    def __init__(self, root, crop=256, skip=7, context=4, bins=16, min_events=2000, train=True, ds=0):
+    def __init__(self, root, crop=256, skip=7, context=4, min_events=2000, train=True, ds=0):
         roots = root if isinstance(root, list) else [root]  # one folder or a list, searched recursively
         self.seqs = [Sequence(os.path.dirname(p)) for r in roots
                      for p in sorted(glob.glob(os.path.join(r, "**", "frame_ts.npy"), recursive=True))]
@@ -51,16 +51,16 @@ class PairDataset(torch.utils.data.Dataset):
         cut = [np.searchsorted(s.ev["t"], s.ts) if s.ev is not None else None for s in self.seqs]  # events before each frame
         self.index = [(k, i) for k, s in enumerate(self.seqs) for i in range((context - 1) * g, len(s) - context * g)
                       if cut[k] is None or cut[k][i + lo] > cut[k][i]]  # gaps with no event at all are holes in the recording
-        self.crop, self.skip, self.context, self.bins, self.min_events, self.train = crop, self.skips[1], context, bins, min_events, train
+        self.crop, self.skip, self.context, self.min_events, self.train = crop, self.skips[1], context, min_events, train
         self.ds = ds  # dataset id carried by every sample (joint training: position in data.sets)
 
     def __len__(self):
         return len(self.index)
 
     def __getitem__(self, key):
-        # keyframes I0, I1, the hidden frames between them, the real events of the gap (time-binned for the teacher,
-        # exact list for the likelihood), and context frames at the gap's own stride: the student sees exactly
-        # the frames a video at this frame rate would give. key: sample, or (sample, skip)
+        # keyframes I0, I1, the hidden frames between them, the real events of the gap (exact list for the likelihood),
+        # and context frames at the gap's own stride: the image side sees exactly the frames a video at this frame rate
+        # would give. key: sample, or (sample, skip)
         n, skip = key if isinstance(key, tuple) else (key, self.skip)
         k, i = self.index[n]
         s, j, c, g = self.seqs[k], i + skip + 1, self.context, skip + 1
@@ -89,15 +89,13 @@ class PairDataset(torch.utils.data.Dataset):
         pol = ev["p"][m].astype(np.int8)
         o = np.lexsort((tau, pix))
         pix, tau, pol = pix[o], tau[o], pol[o]
-        cell = ((pol < 0) * self.bins + np.minimum((tau * self.bins).astype(np.int64), self.bins - 1)) * h * w + pix
-        voxel = np.bincount(cell, minlength=2 * self.bins * h * w).reshape(2 * self.bins, h, w).astype(np.float32)
 
         cut = lambda q: full[q][:, y0:y0 + h, x0:x0 + w].flip(-1) if flip else full[q][:, y0:y0 + h, x0:x0 + w]
         return dict(i0=cut(i), i1=cut(j),
                     mid=torch.stack([cut(q) for q in range(i + 1, j)]) if skip else torch.zeros(0, 3, h, w),
                     mid_tau=torch.from_numpy((s.ts[i + 1:j] - t0) / (t1 - t0)).float(),
                     ctx=torch.stack([cut(q) for q in ctx]), ctx_tau=torch.from_numpy((s.ts[ctx] - t0) / (t1 - t0)).float(),
-                    dt=torch.tensor(t1 - t0, dtype=torch.float32), voxel=torch.from_numpy(voxel),
+                    dt=torch.tensor(t1 - t0, dtype=torch.float32),
                     ds=torch.tensor(self.ds), cfa=cfa_block(s.cfa, y0, x0, w, flip),
                     where=torch.tensor([k, i, y0, x0, flip]),  # sequence, I0 frame, crop corner, flip: to find a sample again
                     ev_pix=torch.from_numpy(pix), ev_tau=torch.from_numpy(tau), ev_pol=torch.from_numpy(pol))
@@ -112,7 +110,7 @@ def datasets(D, split, train):
             continue
         root = os.path.join(s["root"], split)
         root = os.path.join(s["root"], "test") if split == "val" and not os.path.isdir(root) else root
-        out[name] = PairDataset(root, D["crop"], s["skip"], D["context"], D["bins"], D["min_events"] if train else 0, train, d)
+        out[name] = PairDataset(root, D["crop"], s["skip"], D["context"], D["min_events"] if train else 0, train, d)
     return out
 
 
@@ -142,7 +140,8 @@ class AtSkip(torch.utils.data.Dataset):
 
 class JointBatches(torch.utils.data.Sampler):
     # endless batches, each from one dataset and one skip (same number of hidden frames); dataset d with probability
-    # ~ weight[d]; skips: (lo, hi) per dataset, the batch's skip drawn evenly from lo..hi (v8.2)
+    # ~ weight[d]; skips: (lo, hi) per dataset, the batch's skip drawn from lo..hi with probability ~ 1 / (skip + 1): the
+    # gap length log-uniform, so the short gaps of the target videos stay common as the range grows (v9.3; v8.2: evenly)
     def __init__(self, sizes, weights, batch, seed=0, skips=None):
         w = np.array([wt if n > 0 else 0.0 for wt, n in zip(weights, sizes)], dtype=np.float64)
         self.sizes, self.batch, self.seed, self.p, self.skips = sizes, batch, seed, w / w.sum(), skips
@@ -155,7 +154,8 @@ class JointBatches(torch.utils.data.Sampler):
             if self.skips is None:
                 yield [(d, int(q)) for q in n]
             else:
-                k = int(g.integers(self.skips[d][0], self.skips[d][1] + 1))
+                ks = np.arange(self.skips[d][0], self.skips[d][1] + 1)
+                k = int(g.choice(ks, p=(1 / (ks + 1)) / (1 / (ks + 1)).sum()))
                 yield [(d, int(q), k) for q in n]
 
 

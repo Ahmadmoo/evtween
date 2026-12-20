@@ -3,25 +3,44 @@
 Continuous-time event generation from RGB video, **learned from real events**.
 
 Frames show the endpoints of a motion; events show the path between them.
-An image side (V-JEPA 2.1 ViT-B, frozen except LoRA on its last 8 blocks, + a conv head with a pixel branch on I0, I1) turns the frames into a code `F` on the 8×8 patch grid. What the frames cannot tell about the gap goes into a small **note**: 16 numbers per 32×32 px. In training a note writer makes it from the real events, and a guesser learns from `F` alone what the note may say, a KL apart (a conditional VAE). At test the guesser draws one note.
-A physics decoder turns `F` and the note into a log-intensity trajectory `L(u, τ)` (the frames warped along learned flows and blended), and a crossing solver emits events with continuous timestamps.
-The pixels see the **least-event path** inside a tube around `L` as wide as the measured frame noise, so noise in the frames makes no crossings.
-**Residual events** come on top at a learned rate per pixel and polarity: a part tied to the slope of the raw path, which fires like a pixel does (each time its running count passes a whole number), and a random background part. The thresholds and the tube width are **measured** from the data, not learned.
-At test time only RGB is needed.
+An image side (V-JEPA 2.1 ViT-B, fine-tuned whole on the 8 context frames in one pass, + a conv head with a pixel branch on I0, I1) turns the frames into a code `F` on the 8×8 patch grid.
+A physics decoder turns `F` into a log-intensity path `L(u, τ)` (the frames warped along learned flows and blended) and an event gain and background rate per pixel.
+Events follow **one rule**: per pixel and polarity the expected events are the gain × the path's rise or fall ÷ the threshold, plus the background; the pixel fires each time their running sum passes a whole number, and the dead time drops events that come too soon. The thresholds and the dead time are **measured** from the data, not learned.
+Training scores the expected events against the real ones (likelihood, x-t / y-t, earth mover's, PMSE) and the path against the hidden frames (photo). At test time only RGB is needed.
 
 ```
 TRAIN (one stage)
- context frames, I0, I1 ──> image side (V-JEPA 2.1 ViT-B + LoRA, head, pixel branch) ──> F  (per 8×8 patch)
- real events in the gap + F ──> note writer ──> note (mean, spread) ─┐            (16 numbers per 32×32 px)
- F ──> guesser ──> note (mean, spread) ──────────────────────────────┴─> KL
- F + a draw of the writer's note  ──> physics decoder ──> L(u,τ) ──> taut path + residual rate ──> likelihood, x-t / y-t,
- F + a draw of the guesser's note ──> (same decoder)                                                 earth mover's, PMSE
+ 3 frames before I0, I0, I1, 3 after I1 (the gap's stride) ──> image side (V-JEPA 2.1 ViT-B fine-tuned, head, pixel branch) ──> F
+ F + I0, I1 ──> decoder ──> flows, visibility ──> L(u, τ) ──┐
+                     └──> gain κ, background ν ────────────┴──> expected ON / OFF events per pixel and τ step
+ expected events vs the real ones ──> likelihood, x-t / y-t, earth mover's, PMSE;   L vs the hidden frames ──> photo
 
 TEST
- video ──> image side ──> F ──> guesser draws one note ──> physics decoder ──> crossing solver + sensor ──> events (t, x, y, p)
+ video ──> image side ──> F ──> decoder ──> L, κ, ν ──> running sum per pixel and polarity, dead time ──> events (t, x, y, p)
 ```
 
-### This version (`v9.23`)
+### This version (`v9.3`)
+
+`v9.23` with fewer parts: no note (writer, guesser, KL), no crossings (taut path, tube, random thresholds), no look loss, and the video backbone fine-tuned whole on the 8 context frames in one pass. It starts from the v9.23 recipe trained without the note (`runs/abl_nonote/snap_38k.pt` in `evtween_v9.23`, 05_ablations.md B1).
+
+| Change | v9.23 | v9.3 | Why |
+|---|---|---|---|
+| Note | Writer (real events) + guesser (frames), KL-priced | None: the decoder gets `F` alone | Trained without it (B1) the output was the same: validation x-t −2.4%, PMSE +0.5% (34k); test set, HQ-EVFI: count error 0.142 both, PMSE-4 0.024 vs 0.028 |
+| Events | Crossings of the taut path in the frame-noise tube (thresholds `X·C`, `X ~ IG`) + residual events (κ × the raw path's slope) + background | One rule: κ × the path's rise / fall ÷ C + background (v9.23's residual events alone) | In v9.23 the crossings made 8% (BS-ERGB) and 32% (HQ-EVFI) of the events (A3); the rest already came from the rate. No tube, noise table or IG shape left |
+| Likelihood | Crossing hazards, a forward pass over each pixel's last `mix` events | Poisson likelihood of the real event times under the rate, with the dead time | One kind of event |
+| Losses | nll, x-t, EMD (t; x, y), look, PMSE, photo, KL, + the guess path's copies | nll, x-t, EMD (t; x, y), PMSE, photo | look: trained without it (B3) its own term was 3–6% worse, the rest unchanged |
+| Video backbone | Frozen, LoRA on the last 8 blocks; each side (4 frames) encoded alone | Fine-tuned whole at `train.enc_lr` × the learning rate (0.1); the 8 frames in one pass | The 8 frames are one video at the gap's stride; the init's LoRA is merged into the weights |
+| Gaps | HQ-EVFI 1–5 frame steps (7–35 ms), BS-ERGB 1 (36–50 ms), EDS 1–3 (13–40 ms), drawn evenly | HQ-EVFI 1–16 (7–113 ms), BS-ERGB 1–3 (36–150 ms), EDS 1–9 (13–120 ms), drawn with probability ~ 1 / steps | Longer gaps, while the native gap stays the most common (30–55% of a dataset's batches) |
+| Batch, steps | 8 per GPU; 15k steps (fine-tune of v9.11) | 24 per GPU, 2 H100; 30k steps, learning rate 1.5e-4 | 44 GB at 16 per GPU at the longest gaps (A100), so 24 fits 80 GB |
+| Files | `check.py`, `eval_interp.py` | Removed | Both use the note |
+
+- **Load.** `model.upgrade` cuts the note's columns from the decoder gate (exact: B1 fed them zeros) and merges the LoRA update into the backbone weights (`W + B A`). From `abl_nonote/snap_38k.pt` every v9.3 part loads.
+- **Sampler.** `physics.Simulator` takes the slope events from the running sum of expected events on the 128-step path grid (exact time inside each step), the background as Poisson counts with uniform times, then the dead time. Vectorized, no per-event loop.
+- **Validation** prints `loss` (the weighted sum, as in training), each term, `count`, `count_err` (mean |ln(expected / real)| over the val crops with 100+ real events), `on`, `on_real`, at the skips in `data.sets.<name>.val`.
+- **Checks** (A100, the init checkpoint, one val crop per dataset and validated skip): the sampler makes the expected number of events (14,563 vs 14,652 on HQ-EVFI at 7 ms; 68,449 vs 68,119 on BS-ERGB at 107 ms; within 1% in all 8 cases); the likelihood of the sampled events is lowest at the true rate (× 0.5, 0.8, 1, 1.25, 2) in all 8. At step 0 the expected events are 0.51–0.94 × the real ones (the crossings are gone; long gaps lowest). Every trainable parameter gets a gradient (the V-JEPA parameters the video path never uses are frozen). Full frames: 0.43 s per HQ-EVFI frame pair with the sampler.
+- **Evaluation** with the eval notebook needs three changes: no `model.guess` / `model.code` (the decoder takes `F`), `Simulator(model, profile, seed)`, and no inverse-Gaussian draw (`_ig`).
+
+### `v9.23` (separate branch)
 
 `v9.11` fine-tuned (from `snap_48k.pt`, every part loads, 15k steps) with the sensor's refractory period (123 µs,
 `sensor.refractory_period_s`) in **training** as well as in generation. In `v9.2`–`v9.22` it was only in the samplers, so the
@@ -477,28 +496,22 @@ Tube width, no hand-set value:
 
 | Part | What it does |
 |---|---|
-| Image side (`student`, `to_z`) | Video backbone (V-JEPA 2.1 ViT-B, frozen except LoRA on the attention of its last 8 blocks) on frames before I0 and after I1 (each side encoded alone) + conv head (time slots stacked on channels, ConvNeXt blocks, real frame times and gap length), + a pixel branch (I0, I1 through a conv encoder to the code grid, 2 blocks) → `F` on the 8×8 patch grid; no position code, any image size |
-| Note writer (`teacher`, `post`) | ConvNeXt encoder on the time-binned real events → code grid, + `F` (no gradient into it) → two 2×2 steps → mean and log spread of the note (`model.note_dim` numbers per 4×4 code cells). Training only |
-| Guesser (`prior`) | `F` → two 2×2 steps → mean and log spread of the note. At test it draws the note |
-| Decoder | UNet on I0, I1, features **gated by `z` = [`F`, the note brought to the code grid]**: every output is multiplied by a function of `z`, so `z = 0` gives exactly the path with no motion (a cross-fade), `κ = 0.01` and `ν = model.nu`, and the decoder cannot ignore the code |
+| Image side (`student`, `to_z`) | Video backbone (V-JEPA 2.1 ViT-B, fine-tuned whole) on the 8 context frames in one pass (3 before I0, I0, I1, 3 after I1, at the gap's stride) + conv head (time slots stacked on channels, ConvNeXt blocks, real frame times and gap length), + a pixel branch (I0, I1 through a conv encoder to the code grid, 2 blocks) → `F` on the 8×8 patch grid; no position code, any image size |
+| Decoder | UNet on I0, I1, features **gated by `F`**: every output is multiplied by a function of `F`, so `F = 0` gives exactly the path with no motion (a cross-fade), `κ = 0.01` and `ν = model.nu`, and the decoder cannot ignore the code |
 | Path | Warp both frames with learned time-polynomial flows (`K` terms per frame, no RAFT), blend with a time-varying visibility (sigmoid of a cubic in τ). `L(0)`, `L(1)` equal the frames by construction |
-| Tube | `model.taut`: the least-event path within `ε` of `L` (free ends). `ε = 1.96/√2 · σ_L`: `σ_L` is the frame noise measured per dataset and brightness on pixels without events, so 95% of noise-only pixels fit a flat path. Crossings come from this path (`model.paths`) |
-| Residual events | `model.residual_rate`: per pixel and polarity, `(κ_rise·rise + κ_fall·fall) / C_pol + ν_pol·dt` per unit τ, with rise / fall the slope of the **raw** path `L`. 6 decoder maps: `s["kappa"]` (ON / OFF × rise / fall) and `s["nu"]` (ON / OFF, events per second). They don't reset the pixel |
-| Sensor | After each crossing the pixel sets `ref = L` and draws thresholds `X·C` with `X ~ IG(1, k)`. ON fires when the running max of `(L − ref)/C_on` reaches `X_on` (OFF likewise). Thresholds measured per dataset from frame change vs real event counts (`model.measure_c`); threshold spread per event fixed (`model.sigma_event`); no refractory time. Brightness per dataset: learned RGB weights, then `PNG^gamma`; under a Bayer filter (CED) each pixel uses its own channel |
-| Events | `physics.Simulator` samples the same model: exact crossings of the taut path (grid of at least 128 steps, finer where the path is fast; linear pieces) with the random thresholds; slope events per polarity each time their running count passes a whole number; background as a Poisson process. Between gaps the pixel reference moves with the path's free start, so the jump fires nothing. Each event carries its source `s`: 0 crossing, 1 residual (slope), 2 background |
+| Event rate | `model.rate`: per pixel and polarity, `(κ_rise·rise + κ_fall·fall) / C_pol + ν_pol·dt` per unit τ, with rise / fall the slope of `L`. 6 decoder maps: `s["kappa"]` (ON / OFF × rise / fall) and `s["nu"]` (ON / OFF, events per second) |
+| Sensor | Thresholds measured per dataset from frame change vs real event counts (`model.measure_thresholds`, running sums); dead time from the config (`sensor.refractory_period_s`, 123 µs), in training (expected counts and likelihood) and generation. Brightness per dataset: learned RGB weights, then `PNG^gamma`; under a Bayer filter (CED) each pixel uses its own channel |
+| Events | `physics.Simulator`: per pixel and polarity the expected slope events add up and the pixel fires each time the sum passes a whole number (uniform start phase, kept between gaps; exact time inside each 1/128 step of the gap); background Poisson; the dead time drops events within 123 µs of the pixel's last kept one |
 
 ### Losses
 
-| Loss | Stage | Meaning |
-|---|---|---|
-| `nll` | train, interp | Likelihood of the real event **times** on the note path: crossing hazard of the taut path and residual rate at each event, survival of both thresholds between crossings, after the last event and in silent pixels; the first wait per pixel starts from the stationary state. Which events were crossings is summed over by a forward pass per pixel (`loss.mix`). Every pixel pays for the residual events it expects |
-| `xt` | train | Expected vs real ON / OFF events (crossings + residual) on blurred x-t and y-t slices (generalized KL of counts) |
-| `emd_time`, `emd_space` | train | Earth mover's distance between expected and real events, per polarity and real event (shapes): along t per pixel (ms); along x and y of the whole gap's counts (px) |
-| `pmse` | train | PMSE of a sampled stream as its expected value (block error + background variance), relative |
-| `photo` | train, interp | `L(τ)` of the note path must match the real hidden frames (batches with `skip` > 0) |
-| `kl` | train | KL(note writer ‖ guesser) per pixel, free bits below `loss.kl_free` nats per note number |
-| `look` | train | v9.1: L1 of the whole gap's ON / OFF images, each at mass 1 (ON and OFF together), blurred at 1, 2, 4 px, per real event |
-| `nll_guess`, `xt_guess`, `emd_time_guess`, `emd_space_guess`, `look_guess`, `pmse_guess` | train | The event losses on the guess path (`F` + a draw of the guesser's note: what generation does), at `loss.guess` × their weights |
+| Loss | Meaning |
+|---|---|
+| `nll` | Poisson likelihood of the real event times under the rate (per pixel, polarity, τ step), less the events a pixel cannot fire in the dead time after its real events |
+| `xt` | Expected vs real ON / OFF events on blurred x-t and y-t slices (generalized KL of counts) |
+| `emd_time`, `emd_space` | Earth mover's distance between expected and real events, per polarity and real event (shapes): along t per pixel (ms); along x and y of the whole gap's counts (px) |
+| `pmse` | PMSE of the expected events on 2×2×2 and 4×4×4 blocks (16 time slices × px), background variance included, relative |
+| `photo` | `L(τ)` must match the real hidden frames (batches with `skip` > 0) |
 
 ---
 
@@ -506,14 +519,12 @@ Tube width, no hand-set value:
 
 | File | Content |
 |---|---|
-| `model.py` | Backbones, image side, note writer and guesser, gated decoder, flows, `render(s, τ) → L, Y`, tube, residual rate |
-| `losses.py` | Likelihood, x-t / y-t loss, earth mover's, PMSE, photometric, KL, stage logic, validation diagnostics |
-| `physics.py` | Quadratic root solver and event `Simulator` |
+| `model.py` | Backbones, image side, gated decoder, flows, `render(s, τ) → L, Y`, event rate, threshold measurement, loading of v9.23-family checkpoints |
+| `losses.py` | Likelihood, x-t / y-t loss, earth mover's, PMSE, photometric, validation diagnostics |
+| `physics.py` | Sensor profiles and the event `Simulator` |
 | `data.py` | Sequence reader, training samples, collate, joint sampling over the datasets in `data.sets` |
-| `train.py` | Stages `train / interp / probe`, single GPU or `torchrun` DDP, bf16, resume |
-| `generate.py` | RGB video → events `.npz` (guess path: one drawn note per gap) |
-| `eval_interp.py` | Frame interpolation scores (PSNR, SSIM, LPIPS) of the note path at the hidden frames |
-| `check.py` | Per dataset and split: diagnostics, code / path size, event-frame time alignment |
+| `train.py` | One stage, single GPU or `torchrun` DDP, bf16, resume, snapshots |
+| `generate.py` | RGB video → events `.npz` |
 | `HQ-EVFI/hqevfi.py`, `BS-ERGB/bsergb.py`, `EDS/eds.py`, `CED/ced.py` | One converter per dataset: the download (or its extracted folder) → the training layout |
 | `check_data.py` | Checks every converted sequence, and the event / frame alignment per dataset (no model needed) |
 | `toy_data.py` | Synthetic dataset for smoke tests |
@@ -595,50 +606,38 @@ Joint training, `data.sets` in `config.yaml`:
 
 ## 5. Train
 
-v9 trains every part in one stage. Every command accepts dotted overrides; add `torchrun --nproc_per_node 4` for multi-GPU.
+v9.3 trains every part in one stage. Every command accepts dotted overrides; add `torchrun --nproc_per_node 2` for multi-GPU.
 
 ```bash
-# 0. probe (1-2 days): can the backbone predict event counts in the gap? compare backbones
-python train.py train.stage=probe model.backbone=vjepa2_1 train.out=runs/probe_vjepa train.steps=20000
-python train.py train.stage=probe model.backbone=levjepa  train.out=runs/probe_levjepa train.steps=20000
-python train.py train.stage=probe model.backbone=none     train.out=runs/probe_none train.steps=20000
-
-# 1. everything, one stage (from a v8.3 student, or from scratch without train.init)
-python train.py train.init=runs/student_v8.3/last.pt train.out=runs/v9
-
-# 2. optional interp: the note writer only, nll + photo; datasets need hidden frames (skip > 0)
-python train.py train.stage=interp train.init=runs/v9/last.pt data.sets.bsergb.skip=1 train.lr=5e-5 train.out=runs/interp
+torchrun --nproc_per_node 2 train.py                       # config.yaml: from abl_nonote's snap_38k, 40k steps -> runs/v9.3
+sbatch train_v9.3.sbatch                                   # the same on 2 H100, data staged to the node's local disk first
 ```
 
-`train.init` loads every part whose size still fits and lists the parts it skipped.
+`train.init` loads every part whose size still fits (through `model.upgrade`) and lists what it skipped.
 
 ### What to watch (validation line)
 
-| Value | Meaning | Healthy |
-|---|---|---|
-| `nll` | Note path: `F` + a draw of the writer's note (real events) | Lowest |
-| `nll_guess` | Guess path: `F` + a draw of the guesser's note (frames only, what generation does) | Close to `nll` |
-| `nll_no_note` | `F` alone (note = 0) | Above `nll`: the difference is what the note adds |
-| `gap` | `nll_guess − nll`: what the note says that the guesser could not | Small |
-| `kl`, `kl_number` | KL(writer ‖ guesser): nats per pixel, and nats per note number | Above `loss.kl_free`; near 0 = note unused |
-| `xt`, `xt_guess` | The x-t / y-t loss on each path | Falls with training |
-| `res_share` | Share of the expected events (note path) that are residual events (slope part + background) | Well below 1. Above ~0.8 the crossings matter little (v5.2's texture made 63–81% of the generated events) |
-| `emd_time`, `emd_space` (`_guess`) | Earth mover's distance per real event: ms along t; px along x and y of the gap's counts | Falls with training |
-| `pmse`, `pmse_guess` | Expected PMSE of a sample relative to the real blocks' mean square | Falls with training; well below 1 |
-| `photo` | The note path vs the hidden frames (datasets with `skip` > 0) | Falls with training |
+`val <dataset> skip<k> ...`, every `train.save_every` steps, at the skips in `data.sets.<name>.val`:
 
-The run resumes from `train.out/last.pt`. Checkpoints leave out the frozen backbone weights.
+| Key | Meaning | Healthy |
+|---|---|---|
+| `loss` | The weighted sum of the terms, as in training | Falls with training |
+| `nll`, `xt`, `emd_time`, `emd_space`, `pmse`, `photo` | The terms (`photo` only with hidden frames) | Fall with training |
+| `count` | Expected / real events over the val crops | Near 1 |
+| `count_err` | Mean \|ln(expected / real)\| over the val crops with 100+ real events | Low |
+| `on`, `on_real` | Expected and real ON share (%) | Close |
+
+The run resumes from `train.out/last.pt`; `snap_<k>k.pt` keeps the model at every save.
 
 ### Smoke test (CPU, a few minutes)
 
 ```bash
 python toy_data.py data/toy 24
-S="data.sets={\"toy\":{\"root\":\"data/toy\",\"skip\":3}} data.crop=64 data.min_events=50 data.workers=2 data.bins=8 \
-   model.backbone=none model.width=16 model.depth=[1,1,1] model.enc_depth=1 model.pred_dim=64 model.pred_depth=2 \
+S="data.sets={\"toy\":{\"root\":\"data/toy\",\"skip\":[0,3],\"val\":[3]}} data.crop=64 data.min_events=50 data.workers=2 \
+   model.backbone=none model.width=16 model.depth=[1,1,1] model.pred_dim=64 model.pred_depth=2 train.init=null \
    loss.grid=16 train.batch=4 train.lr=1e-3 train.warmup=20 train.log_every=100 train.val_batches=8"
-python train.py $S loss.kl_warmup=200 train.steps=2000 train.save_every=500 train.out=runs/v9
-python train.py $S train.stage=interp train.init=runs/v9/last.pt train.lr=3e-4 train.steps=300 train.save_every=150 train.out=runs/interp
-python generate.py --ckpt runs/v9/last.pt --seq data/toy/val/seq100 --out runs/v9/events.npz
+python train.py $S train.steps=2000 train.save_every=500 train.out=runs/toy
+python generate.py --ckpt runs/toy/last.pt --seq data/toy/val/seq100 --out runs/toy/events.npz
 ```
 
 ---
@@ -650,17 +649,8 @@ python generate.py --ckpt runs/v9/last.pt --seq my_video/ --out events.npz --dat
 python generate.py --ckpt ... --seq ... --set shot_noise_rate_hz=0 pos_thres=x1.2                     # no background, larger ON threshold
 ```
 
-`my_video/` needs only `frames/` and `frame_ts.npy`. Output: `t` (s, float64), `x`, `y` (int16), `p` (int8 ±1), sorted by time. Each gap gets one note drawn by the guesser (`sensor.seed`): another seed gives another plausible stream.
-`shot_noise_rate_hz` scales the decoder's background map (the learned value is `model.nu`; 0 removes it). `sensor.residual_events: false` leaves out residual and background events.
-
-### Event-guided frame interpolation
-
-The note path is also a reconstructor: from I0, I1, `F` and the real events it gives the frames at any time in the gap. `eval_interp.py` renders it in RGB at the hidden frame times (warping and blending the RGB keyframes exactly as `render()` does, in linear light) and scores it against the real hidden frames (PSNR, SSIM, and LPIPS if `pip install lpips`), next to a plain blend, no code (`z = 0`: a cross-fade in linear light) and optionally the guess path (`--student`, frames only). It also saves one example with error maps. The video backbone is needed for every row but the blend (`F`). The note is small, so expect less from it than from the v8.3 teacher.
-
-```bash
-python eval_interp.py --ckpt runs/interp/last.pt --split test --n 200
-python eval_interp.py --ckpt ... --skip bsergb=3 --crop 4096      # large crop = full frames
-```
+`my_video/` needs only `frames/` and `frame_ts.npy`. Output: `t` (s, float64), `x`, `y` (int16), `p` (int8 ±1), sorted by time. `sensor.seed` sets the start phases and the background.
+`shot_noise_rate_hz` scales the decoder's background map (the learned value is `model.nu`; 0 removes it).
 
 ---
 
@@ -668,33 +658,23 @@ python eval_interp.py --ckpt ... --skip bsergb=3 --crop 4096      # large crop =
 
 | Key | Effect |
 |---|---|
-| `data.sets` | Datasets trained together: `root`, `skip` (hidden frames in the gap; `(skip+1)/fps` close to the frame interval of the videos you will convert; v8.2: `[lo, hi]` = one per batch), `weight` (share of batches), `gamma` (PNG → linear light, from `check_data.py`) |
-| `data.context` | Frames per side for the student, taken at the gap's own stride, so training sees the same frame spacing as generation (even for V-JEPA 2.1) |
-| `data.bins` | Time bins of the note writer's event input (32, ~1.1 ms each) |
+| `data.sets` | Datasets trained together: `root`, `skip` (`[lo, hi]` hidden frames in the gap, one per batch, probability ~ 1 / (skip + 1)), `val` (skips validated), `weight` (share of batches), `gamma`; `null` keeps the ids of the others |
+| `data.context` | Frames per side for the image side, at the gap's own stride (training sees the frame spacing of generation) |
 | `model.backbone` | `vjepa2_1`, `levjepa`, or `none` (no world knowledge) |
-| `model.patch`, `model.z_dim`, `model.enc_depth` | Code cell (8 px), the size of `F` (128), note writer's blocks per level (6) |
-| `model.note_dim` | Note numbers per 4×4 code cells (16): the only way event information reaches the decoder in training |
+| `model.patch`, `model.z_dim` | Code cell (8 px) and the size of `F` (128) |
 | `model.depth`, `model.width` | Decoder UNet blocks per level ([4, 4, 12, 8]) and first-level width (64) |
 | `model.pred_dim`, `model.pred_depth` | Image-side head width (384) and conv blocks (8) |
-| `model.lora_rank`, `model.lora_blocks`, `train.lora_lr` | LoRA on the video backbone's attention (V-JEPA 2.1 or LeVJEPA; 0 = off; 16), on the last N blocks (8; ViT-B has 12), its learning rate × `train.lr` (5) |
 | `model.K`, `model.flow_scale` | Flow terms per frame (2) and the bound of each term (32 px) |
-| `model.tube` | `measured` (width from the frame noise), `scalar` (× one learned factor per dataset), `false` (no tube) |
-| `model.nu` | Background events / px / s at `z = 0`; the decoder scales it per pixel and polarity |
-| `model.sigma_event` | Threshold spread per event, fixed (fraction of c); `null` = learned |
-| `model.measure_c` | Thresholds measured from frame change vs real ON/OFF counts per dataset (`c_init` until the first batch of a dataset) |
-| `loss.xt`, `loss.xt_blur` | Weight of the x-t / y-t loss (2.0; 0 = off) and its blur (2 px, 2 ms) |
-| `loss.photo` | Weight of the photometric loss on the note path (10) |
-| `loss.kl`, `loss.kl_free`, `loss.kl_warmup` | KL weight (5.0; 1.0 = with `nll` the ELBO), free nats per note number (0.1), steps for the KL weight to rise from 0 (5000) |
-| `loss.guess` | The event losses on the guess path, × their weights (0.1); `look` aside (v9.11: full weight) |
-| `loss.look` | v9.1: L1 of the blurred whole-gap ON / OFF images at mass 1 (1.0); v9.11: at this weight on both paths |
-| `loss.emd_time`, `loss.emd_space` | Earth mover's distance along t (ms) and along x, y of the gap's counts (px) (0.02 each) |
-| `loss.mix` | How far back, in events, the likelihood looks for a pixel's last crossing (16; cost grows with it) |
-| `loss.grid` | τ steps of the likelihood path (128) |
-| `sensor.*` | Generation only: profile and overrides (`set`), `max_steps`, `residual_events: false` for crossings only |
+| `model.nu` | Background events / px / s at `F = 0`; the decoder scales it per pixel and polarity |
+| `loss.*` | Weights: `nll` 1, `xt` 2 (blur 2 px, 2 ms), `emd_time`, `emd_space` 0.02, `pmse` 1, `photo` 10; `grid`: τ steps of the path and the rate (128) |
+| `train.enc_lr` | The video backbone's learning rate, × `train.lr` (0.1) |
+| `sensor.*` | Profile and overrides (`set`), `seed`, `refractory_period_s` (training and generation) |
 
 ---
 
 ## 8. Status
+
+`v9.3`: see the checks under "This version".
 
 Verified here (CPU, toy data), `v9.11`: see the checks under "This version", `v9.1` and `v9`. Not tested: real data, the real ViT-B weights, GPU speed and memory.
 

@@ -7,9 +7,8 @@ import torch.nn.functional as F
 # to localhost). v9.11: ViT-B/16 (87M, 768 channels, 12 blocks) instead of ViT-L/16 (305M, 1024, 24)
 VJEPA21_URL = "https://dl.fbaipublicfiles.com/vjepa2/vjepa2_1_vitb_dist_vitG_384.pt"
 LEVJEPA_ID = "galilai-group/LeVJEPA-VideoMix-Large"
-NOISE_BINS = 16  # brightness bins of the measured frame noise (tube width)
 C_RANGE = (0.5, 2.0)  # |L1 - L0| of the pixels that measure the thresholds: above the frame noise, below the sensor's speed limit
-KAPPA0 = 0.01  # residual events per threshold of raw path change at z = 0
+KAPPA0 = 0.01  # events per threshold of path change at z = 0 (v9.3: the gain of the only event rule)
 VIS = 3  # visibility V(tau) = sigmoid(cubic in tau)
 
 
@@ -41,74 +40,6 @@ def fourier(v, n=16):
     f = torch.exp(torch.linspace(0, math.log(100), n // 2, device=v.device))
     a = v.float()[..., None] * f
     return torch.cat([a.sin(), a.cos()], -1)
-
-
-def _play(L, eps, ts, out):
-    # play operator along the times ts: the path stays put until the tube [L - eps, L + eps] pushes it. Free start: the
-    # value that stays inside the tube longest, on the side of the first push (inside the tube all the way: the middle).
-    # Adds the path to out; returns where it was pushed (side: -1 lower edge, +1 upper edge, 0 not pushed) and the start's
-    # sources (start = (L[ka] + sa * eps + L[kb] + sb * eps) / 2)
-    lo_max, hi_min = L[:, ts[0]] - eps, L[:, ts[0]] + eps
-    ia = torch.full(eps.shape, ts[0], dtype=torch.long, device=L.device)
-    ib, ka, start, sd = ia.clone(), ia.clone(), torch.zeros_like(eps), torch.zeros_like(eps)
-    done = torch.zeros_like(eps, dtype=torch.bool)
-    for t in ts[1:]:
-        lo, hi = L[:, t] - eps, L[:, t] + eps
-        up, dn = ~done & (lo > hi_min), ~done & (hi < lo_max)
-        start = torch.where(up, hi_min, torch.where(dn, lo_max, start))
-        ka = torch.where(up, ib, torch.where(dn, ia, ka))
-        sd = torch.where(up | dn, up.float() - dn.float(), sd)
-        done = done | up | dn
-        m = lo > lo_max
-        lo_max, ia = torch.where(m, lo, lo_max), torch.where(m, t, ia)
-        m = hi < hi_min
-        hi_min, ib = torch.where(m, hi, hi_min), torch.where(m, t, ib)
-    start = torch.where(done, start, (lo_max + hi_min) / 2)
-    kb, ka = torch.where(done, ka, ib), torch.where(done, ka, ia)
-    sb, sa = torch.where(done, sd, 1.0), torch.where(done, sd, -1.0)
-    g, side = start, torch.zeros(L.shape, dtype=torch.int8, device=L.device)
-    for t in ts:
-        lo, hi = L[:, t] - eps, L[:, t] + eps
-        up, dn = g < lo, g > hi
-        g = torch.where(up, lo, torch.where(dn, hi, g))
-        side[:, t] = dn.to(torch.int8) - up.to(torch.int8)
-        out[:, t] += g
-    return side, ka, kb, sa, sb
-
-
-class Taut(torch.autograd.Function):
-    # least-event path in the tube |g - L| <= eps along time (L: (B, T, N), eps: (B, N)): the taut string, taken as the mean
-    # of the forward and the backward play-operator paths (free ends). Every value of a play path is one value of L -+ eps
-    # (or the mean of two), so backward sends each gradient to that value and only an int8 side per step is kept
-    @staticmethod
-    def forward(ctx, L, eps):
-        T, out, saved = L.shape[1], torch.zeros_like(L), []
-        for ts in (range(T), range(T - 1, -1, -1)):
-            saved += _play(L, eps, list(ts), out)
-        ctx.save_for_backward(*saved)
-        return out / 2
-
-    @staticmethod
-    def backward(ctx, grad):
-        T, grad = grad.shape[1], grad / 2
-        gL, geps = torch.zeros_like(grad), torch.zeros_like(grad[:, 0])
-        for n, ts in enumerate((range(T), range(T - 1, -1, -1))):
-            side, ka, kb, sa, sb = ctx.saved_tensors[5 * n:5 * n + 5]
-            r = torch.zeros_like(geps)  # gradient of the steps since the last push, walking back
-            for t in reversed(list(ts)):
-                r = r + grad[:, t]
-                s = side[:, t].to(grad.dtype)
-                gL[:, t] += torch.where(s != 0, r, 0)
-                geps += s * r
-                r = torch.where(s != 0, 0, r)
-            for k, sk in ((ka, sa), (kb, sb)):  # steps before the first push hold the start value
-                gL.scatter_add_(1, k[:, None], r[:, None] / 2)
-                geps += sk * r / 2
-        return gL, geps
-
-
-def taut(L, eps):
-    return Taut.apply(L, eps)
 
 
 class LayerNorm2d(nn.LayerNorm):
@@ -152,28 +83,19 @@ class UNet(nn.Module):
         return self.head(x)
 
 
-def vit_blocks(net):
-    # the transformer blocks of the backbone (V-JEPA 2.1: net.blocks; LeVJEPA's Hugging Face model: net.encoder.blocks)
-    found = [m for n, m in net.named_modules() if n.split(".")[-1] == "blocks" and isinstance(m, nn.ModuleList)]
-    assert len(found) == 1 and all(isinstance(getattr(getattr(b, "attn", None), k, None), nn.Linear)
-                                   for b in found[0] for k in ("qkv", "proj")), "LoRA: no ViT blocks with attn.qkv / attn.proj found"
-    return found[0]
-
-
-def add_lora(lin, r):
-    # low-rank update on a frozen nn.Linear: y = W x + b + B (A x); B starts at 0, so the layer starts unchanged
-    lin.lora_A = nn.Parameter(torch.empty(r, lin.in_features))
-    lin.lora_B = nn.Parameter(torch.zeros(lin.out_features, r))
-    nn.init.kaiming_uniform_(lin.lora_A, a=math.sqrt(5))
-    lin.register_forward_hook(lambda m, inp, out: out + F.linear(F.linear(inp[0], m.lora_A), m.lora_B))
+def merge_lora(sd, own):
+    # a LoRA update (y = W x + b + B (A x), v9.11-v9.23) merged into the weight it adapts: W + B A. own: the model's state
+    # (the pretrained W; checkpoints did not store the frozen backbone)
+    for k in [k for k in sd if k.endswith(".lora_A")]:
+        w = k[:-len(".lora_A")] + ".weight"
+        sd[w] = own[w] + sd[k[:-1] + "B"].to(own[w]) @ sd[k].to(own[w])
+    return {k: v for k, v in sd.items() if ".lora_" not in k}
 
 
 class Backbone(nn.Module):
-    # frozen pretrained video encoder, built and loaded with the authors' own code;
-    # "none" is a trainable per-frame patch embedding (baseline without world knowledge).
-    # lora_rank > 0: LoRA on the attention (qkv, proj) of the last lora_blocks blocks (V-JEPA 2.1 or LeVJEPA); the rest stays
-    # frozen
-    def __init__(self, kind, dim, lora_rank=0, lora_blocks=8):
+    # pretrained video encoder, built and loaded with the authors' own code; v9.3: fine-tuned whole (v9.11-v9.23: frozen,
+    # LoRA on the attention of its last 8 blocks). "none" is a trainable per-frame patch embedding (no world knowledge)
+    def __init__(self, kind, dim):
         super().__init__()
         self.kind = kind
         if kind == "vjepa2_1":
@@ -181,25 +103,22 @@ class Backbone(nn.Module):
             sd = torch.hub.load_state_dict_from_url(VJEPA21_URL, map_location="cpu")["ema_encoder"]
             self.net.load_state_dict({k.replace("module.", "").replace("backbone.", ""): v for k, v in sd.items()})
             self.tubelet, self.dim = 2, self.net.embed_dim
+            # what the video path never uses (the image-only patch embedding, the norms of the intermediate block outputs
+            # but the last): no gradient, so DDP finds no unused parameters
+            last = f"norms_block.{len(self.net.norms_block) - 1}."
+            for n, q in self.net.named_parameters():
+                q.requires_grad_(not (n.startswith(("img_mod_embed", "patch_embed_img.", "norms_block.")) and not n.startswith(last)))
         elif kind == "levjepa":
             from transformers import AutoModel
             self.net = AutoModel.from_pretrained(LEVJEPA_ID, trust_remote_code=True)
             self.tubelet, self.dim = self.net.config.tubelet_size, self.net.config.embed_dim
         else:
             self.net, self.tubelet, self.dim = nn.Conv2d(3, dim, 16, stride=16), 1, dim
-        if kind != "none":
-            self.net.eval().requires_grad_(False)
-        self.lora = bool(lora_rank) and kind != "none"  # "none" is trained whole anyway
-        if self.lora:
-            blocks = vit_blocks(self.net)
-            assert 0 < lora_blocks <= len(blocks), f"model.lora_blocks: 1 to {len(blocks)}"
-            for blk in blocks[-lora_blocks:]:
-                add_lora(blk.attn.qkv, lora_rank)
-                add_lora(blk.attn.proj, lora_rank)
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1, 1), persistent=False)
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1, 1), persistent=False)
 
     def train(self, mode=True):
+        # the pretrained encoder keeps its evaluation behaviour (no drop path): fine-tuning changes its weights only
         super().train(mode)
         if self.kind != "none":
             self.net.eval()
@@ -211,21 +130,19 @@ class Backbone(nn.Module):
         if self.kind == "none":
             return self.net(clip.flatten(0, 1)).view(B, T, self.dim, H // 16, W // 16).permute(0, 1, 3, 4, 2)
         x = (clip.transpose(1, 2) - self.mean) / self.std
-        # with LoRA, gradients reach only its blocks: no frozen weight needs them, so nothing is stored for the blocks before
-        with torch.set_grad_enabled(self.lora and torch.is_grad_enabled()):
-            tok = self.net(x) if self.kind == "vjepa2_1" else self.net(pixel_values=x).last_hidden_state[:, 1:]
+        tok = self.net(x) if self.kind == "vjepa2_1" else self.net(pixel_values=x).last_hidden_state[:, 1:]
         return tok.reshape(B, T // self.tubelet, H // 16, W // 16, self.dim)
 
 
 class Student(nn.Module):
-    # the image side: frozen video backbone (or LoRA-tuned) on the context frames + conv head: the time slots stacked on
-    # channels, ConvNeXt blocks on the token grid, then 16 / patch cells per token side. No position code and no attention:
-    # any image size. I0, I1 at full resolution through a conv encoder join on the code grid, then 2 more blocks there:
-    # the pixel detail the 16 px tokens lack. Its last layer starts at 0 (the branch starts as no change)
-    def __init__(self, backbone, dim, depth, patch=16, lora_rank=0, lora_blocks=8, context=4, width=64):
+    # the image side: the video backbone on the context frames in one pass + conv head: the time slots stacked on channels,
+    # ConvNeXt blocks on the token grid, then 16 / patch cells per token side. No position code and no attention: any image
+    # size. I0, I1 at full resolution through a conv encoder join on the code grid, then 2 more blocks there: the pixel
+    # detail the 16 px tokens lack. Its last layer starts at 0 (the branch starts as no change)
+    def __init__(self, backbone, dim, depth, patch=16, context=4, width=64):
         super().__init__()
         self.up = 16 // patch  # path-code cells per backbone token side (patch 8: 2 x 2 per 16 x 16 token)
-        self.backbone = Backbone(backbone, dim, lora_rank, lora_blocks)
+        self.backbone = Backbone(backbone, dim)
         slots = 2 * context // self.backbone.tubelet
         self.inp = nn.Conv2d(slots * self.backbone.dim, dim, 1)
         self.time = nn.Linear(16 * (slots + 1), dim)  # slot times and gap length, one vector per sample
@@ -237,21 +154,19 @@ class Student(nn.Module):
         self.fine = nn.Sequential(Block(dim), Block(dim))
 
     def forward(self, ctx, ctx_tau, dt):
-        # ctx: frames up to I0 then from I1 on (gap frames never included); ctx_tau: their times in gap units
+        # ctx: the frames up to I0 and from I1 on, at the gap's own stride (the video at this frame rate without the frames
+        # inside the gap); ctx_tau: their times in gap units. v9.3: one pass over all of them (v9.23: each side alone)
         B, T = ctx.shape[:2]
-        tok, tt = [], []
-        for side in (slice(0, T // 2), slice(T // 2, T)):  # encode each side alone so the backbone never sees a fake jump
-            tok.append(self.backbone(ctx[:, side]))
-            tt.append(ctx_tau[:, side].reshape(B, -1, self.backbone.tubelet).mean(-1))
-        tok, tt = torch.cat(tok, 1), torch.cat(tt, 1)  # (B, slots, h, w, D) in time order, (B, slots)
+        tok = self.backbone(ctx)  # (B, slots, h, w, D) in time order
+        tt = ctx_tau.reshape(B, -1, self.backbone.tubelet).mean(-1)  # (B, slots)
         x = self.inp(tok.permute(0, 1, 4, 2, 3).flatten(1, 2))
         x = x + self.time(torch.cat([fourier(tt).flatten(1), fourier(dt.reshape(B).log())], -1))[..., None, None]
         return self.fine(self.out(self.blocks(x)) + self.pix(ctx[:, T // 2 - 1:T // 2 + 1].flatten(1, 2)))
 
 
 class EventEncoder(nn.Module):
-    # conv encoder to the code grid (patch = 2 ** levels px): the note writer's on the gap's real events (time-binned), the
-    # student's pixel branch on I0, I1; depth blocks per level, max(2, depth) at the end (levels 4, depth 1: the v5 encoder)
+    # conv encoder to the code grid (patch = 2 ** levels px): the image side's pixel branch on I0, I1; depth blocks per level,
+    # max(2, depth) at the end (the name is from v5-v9.23, where the note writer used it on the gap's events too)
     def __init__(self, cin, z_dim, width, levels=4, depth=1):
         super().__init__()
         ch = [width, 2 * width, 4 * width, 4 * width, 4 * width][:levels + 1]
@@ -265,21 +180,9 @@ class EventEncoder(nn.Module):
         return self.net(x)
 
 
-def note_head(cin, dim, n):
-    # code grid -> the note's grid (two 2 x 2 steps: 4 x 4 code cells, 32 px at patch 8; a block on each grid) -> mean and
-    # log spread of n numbers. Last layer: weights 0, log spread -2: the note starts as N(0, 0.14^2) on both sides (no KL,
-    # little noise into the decoder, so the noise it does make pushes the writer to make the note informative)
-    head = nn.Sequential(nn.Conv2d(cin, dim, 1), Block(dim), LayerNorm2d(dim), nn.Conv2d(dim, dim, 2, stride=2), Block(dim),
-                         LayerNorm2d(dim), nn.Conv2d(dim, dim, 2, stride=2), Block(dim), LayerNorm2d(dim),
-                         nn.Conv2d(dim, 2 * n, 1))
-    nn.init.zeros_(head[-1].weight)
-    nn.init.constant_(head[-1].bias, -2.0)
-    nn.init.zeros_(head[-1].bias[:n])
-    return head
-
 
 class Decoder(nn.Module):
-    # frames + code z (the image side's F and the note) -> per-pixel path coefficients; every coefficient is gated by z, so
+    # frames + code z (the image side's F) -> per-pixel path coefficients; every coefficient is gated by z, so
     # z = 0 gives exactly the path with no motion (a cross-fade of the two frames) and the decoder cannot ignore the code
     def __init__(self, cin, z_dim, cout, width, depth):
         super().__init__()
@@ -294,49 +197,30 @@ class Decoder(nn.Module):
 
 
 class EvTween(nn.Module):
-    def __init__(self, width=64, depth=(4, 4, 12, 8), K=2, z_dim=64, flow_scale=64.0, gamma=2.2,
-                 eps=0.01, c_init=0.25, r_init=1.0, backbone="vjepa2_1", pred_dim=512, pred_depth=8, bins=32, amp=True,
-                 gammas=None, sigma_event=0.2, nu=0.1, tube="measured", measure_c=True, patch=8, enc_depth=6, lora_rank=0,
-                 lora_blocks=8, context=4, note_dim=16):
+    def __init__(self, width=64, depth=(4, 4, 12, 8), K=2, z_dim=128, flow_scale=32.0, gamma=1.0, eps=0.01, c_init=0.25,
+                 r_init=1.0, backbone="vjepa2_1", pred_dim=384, pred_depth=8, amp=True, gammas=None, nu=0.1, patch=8,
+                 context=4):
         super().__init__()
         self.K, self.flow_scale, self.gamma, self.eps, self.amp = K, flow_scale, gamma, eps, amp
-        self.mult = max(16, 4 * patch, 2 ** (len(depth) - 1))  # frames padded so the note's grid (4 code cells) fits
         assert patch in (4, 8, 16), "model.patch: 4, 8 or 16 px"
         self.patch = patch  # path code cell size (px): one z per patch x patch pixels
-        # v9: the image side (student) gives F on the code grid; the note writer (event encoder + post, training only) and
-        # the guesser (prior, on F) give the note: note_dim numbers per 4 x 4 code cells, a KL apart. The decoder gets F
-        # and one draw of the note (the writer's in training, the guesser's at test)
-        self.teacher = EventEncoder(2 * bins, z_dim, width, int(math.log2(patch)), enc_depth)
-        self.post = note_head(2 * z_dim, z_dim, note_dim)  # events + F (no gradient into F)
-        self.prior = note_head(z_dim, z_dim, note_dim)
-        # crossings come from the least-event path in the frame-noise tube; its width is measured (no learned map).
-        # "scalar": times one learned factor per dataset; false: no tube
-        self.tube = {True: "measured", None: False}.get(tube, tube)
-        assert self.tube in (False, "measured", "scalar"), "model.tube: measured | scalar | false"
-        self.measure_c = measure_c  # thresholds measured from frames + event counts instead of learned
-        # outputs: flows a, b (2K each), visibility (VIS + 1), residual rate kappa (ON / OFF x rise / fall), nu (ON / OFF)
-        self.decoder = Decoder(6, z_dim + note_dim, 4 * K + VIS + 1 + 6, width, depth)
-        self.student = Student(backbone, pred_dim, pred_depth, patch, lora_rank, lora_blocks, context, width)
+        self.mult = max(16, 2 ** (len(depth) - 1))  # frames padded to the backbone's 16 px tokens and the UNet's levels
+        # v9.3: the decoder gets the image side's F alone (no note). Outputs: flows a, b (2K each), visibility (VIS + 1),
+        # event gain kappa (ON / OFF x rise / fall), background nu (ON / OFF)
+        self.decoder = Decoder(6, z_dim, 4 * K + VIS + 1 + 6, width, depth)
+        self.student = Student(backbone, pred_dim, pred_depth, patch, context, width)
         self.to_z = nn.Conv2d(pred_dim, z_dim, 1)
-        self.to_counts = nn.Conv2d(pred_dim, 2 * bins, 1)
-        # one sensor and one brightness mapping per dataset (cameras differ), picked by the dataset id of each sample
+        # one sensor and one brightness mapping per dataset (cameras differ), picked by the dataset id of each sample.
+        # Thresholds: measured from frame change vs real ON / OFF counts (c_init, r_init until then), not learned
         n = len(gammas or [gamma])
-        full = lambda v: nn.Parameter(torch.full((n,), math.log(v)))
-        self.log_c, self.log_r = full(c_init), full(r_init)          # ON threshold, C_off / C_on
-        self.log_k = full(4.0)                                        # inverse-Gaussian shape (timing regularity)
-        if self.tube == "scalar":
-            self.log_tube = nn.Parameter(torch.zeros(n))              # log factor on the measured tube width
-        # sigma_event: threshold spread per event (fraction of c), fixed in the config (None = learned: it then soaks up the
-        # path's errors). nu: background events per pixel per second at z = 0 (the decoder scales it per pixel and polarity)
+        self.register_buffer("log_c", torch.full((n,), math.log(c_init)))  # ON threshold
+        self.register_buffer("log_r", torch.full((n,), math.log(r_init)))  # C_off / C_on
         assert nu > 0, "model.nu: background rate at z = 0, > 0"
-        self.k_fixed, self.nu0 = None if sigma_event is None else sigma_event ** -2, nu
+        self.nu0 = nu  # background events per pixel per second at z = 0 (the decoder scales it per pixel and polarity)
         self.w_rgb = nn.Parameter(torch.tensor([[0.299, 0.587, 0.114]]).log().repeat(n, 1))  # RGB weights (softmax), learned
         self.register_buffer("gammas", torch.tensor(gammas or [gamma], dtype=torch.float32), persistent=False)  # from config
-        if self.tube:  # frame noise sigma_L per dataset and brightness bin, measured during training (0 = not measured yet)
-            self.register_buffer("noise", torch.zeros(n, NOISE_BINS))
-        if measure_c:  # running moment equations of the threshold fit per dataset (0 = not measured yet)
-            self.register_buffer("c_zx", torch.zeros(n, 2, 2))
-            self.register_buffer("c_zd", torch.zeros(n, 2))
+        self.register_buffer("c_zx", torch.zeros(n, 2, 2))  # running moment equations of the threshold fit per dataset
+        self.register_buffer("c_zd", torch.zeros(n, 2))     # (0 = not measured yet)
 
     @property
     def c(self):
@@ -358,22 +242,18 @@ class EvTween(nn.Module):
         return (img * w).sum(1, keepdim=True).clamp(1e-6, 1) ** self.gammas[ds].view(B, 1, 1, 1)
 
     def sensor(self, ds):
-        # per sample: thresholds (C_on, C_off), IG shape k
+        # per sample: thresholds (C_on, C_off), (B, 2): measured where the dataset has been measured, else the initial values
         c = self.log_c.exp()[ds]
-        k = self.log_k.exp()[ds] if self.k_fixed is None else torch.full_like(c, self.k_fixed)
-        C = torch.stack([c, c * self.log_r.exp()[ds]], 1)
-        if self.measure_c:  # measured thresholds where the dataset has been measured, else the initial value
-            m, ok = self.c_measured()
-            C = torch.where(ok[ds, None], m[ds], C)
-        return C, k
+        m, ok = self.c_measured()
+        return torch.where(ok[ds, None], m[ds], torch.stack([c, c * self.log_r.exp()[ds]], 1))
 
-    def residual_rate(self, s, slope, dt, nu_scale=1.0, C=None):
-        # residual events per unit tau (they don't reset the pixel), ON and OFF: (B, 2, T, H*W) from the raw path's slope
-        # dL/dtau (B, T, H*W), not the taut path's, so change the tube flattens can still make events where z says so:
-        # (kappa_rise relu(slope) + kappa_fall relu(-slope)) / C_pol + nu_pol dt. C: thresholds (B, 2, 1, H*W) (sampler),
-        # else the sensor's; nu_scale: background as set in a sensor profile (1 = learned)
+    def rate(self, s, slope, dt, nu_scale=1.0, C=None):
+        # the events the model expects per unit tau, ON and OFF: (B, 2, T, H*W) from the path's slope dL/dtau (B, T, H*W):
+        # (kappa_rise relu(slope) + kappa_fall relu(-slope)) / C_pol + nu_pol dt. v9.3: the only event rule (no crossings,
+        # no tube; v9.23's residual events). C: thresholds (B, 2, 1, H*W) (sampler), else the sensor's; nu_scale: background
+        # as set in a sensor profile (1 = learned)
         k, nu = s["kappa"].flatten(3), s["nu"].flatten(2) * nu_scale
-        C = self.sensor(s["ds"])[0][:, :, None, None] if C is None else C
+        C = self.sensor(s["ds"])[:, :, None, None] if C is None else C
         up, down = F.relu(slope)[:, None], F.relu(-slope)[:, None]
         dt = torch.as_tensor(dt, dtype=nu.dtype, device=nu.device).view(-1, 1, 1)
         return (k[:, :, :1] * up + k[:, :, 1:] * down) / C + (nu * dt)[:, :, None]
@@ -403,74 +283,19 @@ class EvTween(nn.Module):
         c = torch.linalg.solve(self.c_zx + 1e-6 * torch.eye(2, device=self.c_zx.device), self.c_zd.unsqueeze(-1))[..., 0]
         return c.clamp(0.02, 5.0), (self.c_zd.abs().sum(1) > 0) & (c > 0).all(-1)
 
-    def noise_bin(self, L):
-        # brightness bin of L = log(Y + eps): NOISE_BINS equal steps from log(eps) (black) to 0 (white)
-        lo = math.log(self.eps)
-        return ((L - lo) / -lo * NOISE_BINS).long().clamp(0, NOISE_BINS - 1)
-
-    @torch.no_grad()
-    def measure_noise(self, p, b, pix, momentum=0.99, min_px=100):
-        # running frame-noise table, like BatchNorm statistics: a pixel without events in the gap saw no change, so its
-        # L1 - L0 is the noise of two frames: sigma_L = median |L1 - L0| / 0.6745 / sqrt(2), per dataset and brightness bin
-        H, W = p["H"], p["W"]
-        L0, L1 = (torch.log(p[k][:, 0, :H, :W] + self.eps).flatten() for k in ("y0", "y1"))
-        quiet = torch.ones_like(L0, dtype=torch.bool)
-        quiet[b * H * W + pix] = False
-        if not quiet.any():
-            return
-        key = (p["ds"].repeat_interleave(H * W) * NOISE_BINS + self.noise_bin((L0 + L1) / 2))[quiet]
-        d, o = (L1 - L0)[quiet].abs().sort()
-        key, o = key[o].sort(stable=True)  # grouped by key, sorted by |L1 - L0| inside each group
-        n = torch.bincount(key, minlength=self.noise.numel())
-        mid = d[o][(n.cumsum(0) - n + n // 2).clamp(max=len(d) - 1)] / 0.6745 / math.sqrt(2)
-        old = self.noise.view(-1)
-        old.copy_(torch.where(n >= min_px, torch.where(old > 0, momentum * old + (1 - momentum) * mid, mid), old))
-
-    def noise_table(self):
-        # bins without a measurement take the nearest measured bin of their dataset (none measured: 0, no tube)
-        j = torch.arange(NOISE_BINS, device=self.noise.device)
-        dist = torch.where(self.noise[:, None] > 0, (j[:, None] - j[None]).abs().float(), math.inf)
-        return self.noise.gather(1, dist.argmin(-1))
-
-    def tube_eps(self, s):
-        # tube half-width per pixel (B, H*W): 1.96 / sqrt(2) x the frame noise at its brightness, so 95% of pixels that only
-        # see noise (L1 - L0 ~ N(0, 2 sigma^2)) fit a flat path ("scalar": times one learned factor per dataset)
-        L0, L1 = (torch.log(s[k][:, 0] + self.eps).flatten(1) for k in ("y0", "y1"))
-        eps = 1.96 / math.sqrt(2) * self.noise_table()[s["ds"][:, None], self.noise_bin((L0 + L1) / 2)]
-        return eps * self.log_tube.exp()[s["ds"], None] if self.tube == "scalar" else eps
-
-    def paths(self, L, s):
-        # what the pixels see, from the raw path L (B, T, H*W): the taut path in the tube (crossings), or L without a tube
-        return taut(L, self.tube_eps(s)) if self.tube else L
-
     def upgrade(self, sd):
-        # older checkpoints: one sensor value -> every dataset. v8.3 -> v9: the event encoder drops its frame inputs (the
-        # last 6 channels) and the gate's weights for the note start as a fresh layer's (PyTorch's default bound). Tiny
-        # ones leave the note unused: the decoder then neither gains from it nor suffers its noise, so nothing pushes it
+        # v9.23-family checkpoints (v9.3 starts from one): one sensor value -> every dataset; the decoder's gate drops the
+        # note's columns (exact for abl-nonote, which fed them zeros); the backbone's LoRA update is merged into its weights
+        # (the backbone is fine-tuned whole now); the note writer, guesser, probe head and tube table are not loaded
         own = self.state_dict()
         sd = {k: v.expand_as(own[k]).clone() if k in own and v.dim() == 0 and own[k].dim() == 1 else v for k, v in sd.items()}
-        w, o = sd.get("teacher.net.0.weight"), own["teacher.net.0.weight"]
-        if w is not None and w.shape[1] == o.shape[1] + 6:
-            sd["teacher.net.0.weight"] = w[:, :o.shape[1]]
-        w, o = sd.get("decoder.gate.weight"), own["decoder.gate.weight"]
-        if w is not None and w.shape[0] == o.shape[0] and w.shape[1] < o.shape[1]:
-            new = torch.empty(w.shape[0], o.shape[1] - w.shape[1], 1, 1).uniform_(-1, 1) / math.sqrt(o.shape[1])
-            sd["decoder.gate.weight"] = torch.cat([w, new.to(w)], 1)
-        return sd
+        w, n = sd.get("decoder.gate.weight"), own["decoder.gate.weight"].shape[1]
+        if w is not None and w.shape[1] > n:
+            sd["decoder.gate.weight"] = w[:, :n]
+        return merge_lora(sd, own)
 
     def load_state_dict(self, sd, strict=False):
         return super().load_state_dict(self.upgrade(sd), strict=strict)
-
-    def frozen(self, name):
-        # pretrained video backbone weights; its LoRA weights are trained and saved
-        return name.startswith("student.backbone.net.") and self.student.backbone.kind != "none" and ".lora_" not in name
-
-    def fixed(self, name):
-        return (name == "log_k" and self.k_fixed is not None) or (name in ("log_c", "log_r") and self.measure_c)
-
-    def state(self):
-        # checkpoint without the frozen pretrained networks (reloaded from their official sources)
-        return {k: v for k, v in self.state_dict().items() if not self.frozen(k)}
 
     def _ac(self, x):
         return torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp and x.is_cuda)
@@ -481,44 +306,22 @@ class EvTween(nn.Module):
         return y.view(*x.shape[:-2], *y.shape[-2:])
 
     def prepare(self, i0, i1, ds=None, cfa=None):
-        # frame-only inputs shared by teacher and decoder, padded to the patch grid; ds: dataset id per sample
+        # frame-only inputs of the decoder, padded to the patch grid; ds: dataset id per sample
         H, W = i0.shape[-2:]
         i0, i1 = self._pad(i0), self._pad(i1)
         ds = torch.zeros(len(i0), dtype=torch.long, device=i0.device) if ds is None else ds
         y0, y1 = self.bright(i0, ds, cfa), self.bright(i1, ds, cfa)
         return dict(x=torch.cat([i0, i1], 1), i0=i0, i1=i1, y0=y0, y1=y1, H=H, W=W, ds=ds, cfa=cfa)
 
-    def predict(self, ctx, ctx_tau, dt, head="z"):
-        # the image side: F on the code grid (head "counts": the probe's event counts)
+    def predict(self, ctx, ctx_tau, dt):
+        # the image side: F on the code grid
         ctx = self._pad(ctx)
         with self._ac(ctx):
             f = self.student(ctx, ctx_tau, dt).float()
-        return (self.to_z if head == "z" else self.to_counts)(f)
-
-    def _note(self, x):
-        mu, ls = x.float().chunk(2, 1)
-        return torch.cat([mu, 5 * torch.tanh(ls / 5)], 1)  # log spread within +-5
-
-    def encode(self, p, voxel, f):
-        # the note writer (training only): the gap's real events + what the image side already knows (F, no gradient into
-        # it) -> mean and log spread of the note
-        v = torch.log1p(self._pad(voxel))
-        with self._ac(v):
-            return self._note(self.post(torch.cat([self.teacher(v).float(), f.detach()], 1)))
-
-    def guess(self, f):
-        # the guesser: what the note may say, from the image side alone -> mean and log spread of the note
-        with self._ac(f):
-            return self._note(self.prior(f))
-
-    def code(self, f, m, gen=None):
-        # the decoder's input: F and one draw of the note (m: mean and log spread), brought to the code grid
-        mu, ls = m.chunk(2, 1)
-        r = mu + ls.exp() * torch.randn(mu.shape, device=mu.device, dtype=mu.dtype, generator=gen)
-        return torch.cat([f, F.interpolate(r, size=f.shape[-2:], mode="bilinear", align_corners=False)], 1)
+        return self.to_z(f)
 
     def decode(self, p, z):
-        # path code -> trajectory state used by render() and the residual event rate
+        # path code -> trajectory state used by render() and the event rate
         with self._ac(z):
             out = self.decoder(p["x"], z)
         H, W, B, K = p["H"], p["W"], z.shape[0], self.K
@@ -528,7 +331,7 @@ class EvTween(nn.Module):
         return dict(y0=crop(p["y0"]), y1=crop(p["y1"]), ds=p["ds"], cfa=p["cfa"],
                     a=bound(a, self.flow_scale).reshape(B, K, 2, H, W), b=bound(b, self.flow_scale).reshape(B, K, 2, H, W),
                     d=bound(d, 6.0),
-                    # residual events per threshold of raw path change, (B, ON / OFF, rise / fall, H, W): 0.01 at z = 0
+                    # events per threshold of path change, (B, ON / OFF, rise / fall, H, W): 0.01 at z = 0
                     kappa=KAPPA0 * bound(kap, 8.0).exp().view(B, 2, 2, H, W),
                     # background events per pixel per second, (B, ON / OFF, H, W): model.nu split evenly at z = 0
                     nu=self.nu0 / 2 * bound(nu, 8.0).exp())
@@ -551,13 +354,14 @@ class EvTween(nn.Module):
         return torch.log(Y + self.eps), Y
 
 
+
 def build_model(cfg):
-    # one gamma per entry of data.sets (position = dataset id); older configs: one dataset
+    # one gamma per entry of data.sets (position = dataset id; null entries keep the ids of the others)
     g = cfg["model"].get("gamma", 2.2)
     gammas = [(v or {}).get("gamma", g) for v in (cfg["data"].get("sets") or {}).values()] or [g]
-    m = EvTween(**cfg["model"], bins=cfg["data"]["bins"], context=cfg["data"]["context"], gammas=gammas)
-    # v9.2: the pixel refractory period per dataset (s), a sensor parameter for generation (physics.profile): one value for
-    # every dataset or {name: value}; 0 / absent = none (v9.11 and older)
+    m = EvTween(**cfg["model"], context=cfg["data"]["context"], gammas=gammas)
+    # the pixel refractory period per dataset (s), a sensor parameter in training and generation: one value for every
+    # dataset or {name: value}; 0 / absent = none
     r = (cfg.get("sensor") or {}).get("refractory_period_s", 0.0) or 0.0
     names = list((cfg["data"].get("sets") or {}).keys()) or [None]
     m.refractory = [float(r.get(k, 0.0) if isinstance(r, dict) else r) for k in names]

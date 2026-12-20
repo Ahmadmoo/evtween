@@ -6,7 +6,7 @@ from data import Sequence
 from model import build_model
 from physics import Simulator, resolve
 
-ap = argparse.ArgumentParser(description="RGB video -> continuous-time events (student path, no events needed)")
+ap = argparse.ArgumentParser(description="RGB video -> continuous-time events (no events needed)")
 ap.add_argument("--ckpt", required=True)
 ap.add_argument("--seq", required=True, help="folder with frames/*.png and frame_ts.npy")
 ap.add_argument("--out", default="events.npz")
@@ -27,11 +27,9 @@ prof = resolve(model, args.sensor or S.get("profile", "learned"), dict(S.get("se
 print("sensor:", {k: float(f"{v:.4g}") for k, v in prof.items()})
 if args.save_profile:
     yaml.safe_dump(prof, open(args.save_profile, "w"), sort_keys=False)
-sim = Simulator(model, prof, int(S["max_steps"]), int(S["seed"]),
-                residual_events=bool(S.get("residual_events", True)))
+sim = Simulator(model, prof, int(S["seed"]))
 
 seq, c, parts = Sequence(args.seq), ck["cfg"]["data"]["context"], []
-gen = torch.Generator(dev).manual_seed(int(S["seed"]))
 N, ts = len(seq), seq.ts
 with torch.no_grad():
     for i in range(N - 1):
@@ -40,7 +38,7 @@ with torch.no_grad():
         tau = torch.tensor([(ts[q] - ts[i]) / (ts[i + 1] - ts[i]) for q in idx], device=dev)[None].float()
         p = model.prepare(ctx[:, c - 1], ctx[:, c], torch.tensor([ds], device=dev))
         f = model.predict(ctx, tau, torch.tensor([ts[i + 1] - ts[i]], device=dev).float())
-        parts.append(sim.run(model.decode(p, model.code(f, model.guess(f), gen)), ts[i], ts[i + 1]))  # one draw of the guesser's note
+        parts.append(sim.run(model.decode(p, f), ts[i], ts[i + 1]))
         print(f"\r{i + 1}/{N - 1} frames, {sum(len(q['t']) for q in parts)} events", end="", flush=True)
 
 np.savez(args.out, **{k: np.concatenate([q[k] for q in parts]) for k in "txyp"})
